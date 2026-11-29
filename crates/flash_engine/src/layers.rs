@@ -2,10 +2,11 @@
 //! with compile-time verified `ThreadWorkspace <= 512 KB` and dual-mode (`"pii"` / `"ner"`) CRF.
 
 use crate::fln::{f16_to_f32, EngineConfig, FlnDType, FlnFile};
+#[cfg(target_arch = "x86_64")]
+use crate::kernels::fast_exp_avx2;
 use crate::kernels::{
-    dequant_epilogue_strided_f32, fast_exp_avx2, fast_exp_f32, fwht_blocks_inplace,
-    gemm_u4_i32_dispatch, gemm_vnni_i32_dispatch, quantize_activations_u8_zp128, EpilogueAct,
-    KernelKind,
+    dequant_epilogue_strided_f32, fast_exp_f32, fwht_blocks_inplace, gemm_u4_i32_dispatch,
+    gemm_vnni_i32_dispatch, quantize_activations_u8_zp128, EpilogueAct, KernelKind,
 };
 use crate::tokenizer::{
     PtrHashView, StreamCursor, TokFeat, TokenizerScratch, MAX_WINDOW_TOKENS, NUM_NGRAMS,

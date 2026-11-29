@@ -48,11 +48,11 @@ jobs:
             target_label: win-amd64
             target: x86_64-pc-windows-msvc
             manylinux: ""
-          - os: macos-14
+          - os: macos-latest
             target_label: macos-arm64
             target: aarch64-apple-darwin
             manylinux: ""
-          - os: macos-14
+          - os: macos-latest
             target_label: macos-x86_64
             target: x86_64-apple-darwin
             manylinux: ""
@@ -98,7 +98,7 @@ jobs:
           - os: windows-latest
             target_label: windows-x86_64
             archive_ext: zip
-          - os: macos-14
+          - os: macos-latest
             target_label: macos-arm64
             archive_ext: tar.gz
     steps:

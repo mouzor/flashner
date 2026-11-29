@@ -728,6 +728,7 @@ pub fn gemm_u4_i32_scalar_ref(
 }
 
 /// Dispatch `I8_VNNI_TILE` `i32` GEMM across supported hardware backends.
+#[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_vnni_i32_dispatch(
     kind: KernelKind,
@@ -765,6 +766,7 @@ pub fn gemm_vnni_i32_dispatch(
 }
 
 /// Dispatch `U4_TMAC_LUT` `i32` GEMM (`vpshufb` 16-byte LUT vs `scalar_ref`).
+#[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_u4_i32_dispatch(
     kind: KernelKind,
