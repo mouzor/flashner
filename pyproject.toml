@@ -32,6 +32,7 @@ dependencies = []
 [project.urls]
 Homepage = "https://github.com/mouzor/flashner"
 Repository = "https://github.com/mouzor/flashner"
+Paper = "https://doi.org/10.5281/zenodo.24652095"
 Issues = "https://github.com/mouzor/flashner/issues"
 
 [project.scripts]

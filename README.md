@@ -1,5 +1,6 @@
 # FlashNER
 
+[![Preprint DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24652095.svg)](https://doi.org/10.5281/zenodo.24652095)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](./LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](./pyproject.toml)
 [![Rust + VNNI SIMD](https://img.shields.io/badge/Engine-Rust%20%2B%20x86__64%20VNNI-orange.svg)](./crates/flash_engine)
@@ -223,10 +224,12 @@ flashner/
 FlashNER is released under the [Apache License 2.0](./LICENSE).
 
 ```bibtex
-@software{magerramov2026flashner,
-  title  = {FlashNER: Outlier-Free Bidirectional Delta Memory for Structured Named Entity Recognition},
-  author = {Magerramov, Amin},
-  year   = {2026},
-  url    = {https://github.com/mouzor/flashner}
+@misc{magerramov2026flashner,
+  title     = {FlashNER: Outlier-Free Bidirectional Delta Memory for Structured Named Entity Recognition},
+  author    = {Magerramov, Amin},
+  year      = {2026},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.24652095},
+  url       = {https://doi.org/10.5281/zenodo.24652095}
 }
 ```
