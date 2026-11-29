@@ -64,6 +64,7 @@ include = [
 ]
 exclude = [
     { path = "src/flashner/_bundled/*.fln", format = "sdist" },
+    { path = "models/*.fln", format = "sdist" },
 ]
 
 [tool.pytest.ini_options]
