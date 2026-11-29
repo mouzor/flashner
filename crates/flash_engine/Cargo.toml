@@ -1,0 +1,22 @@
+[package]
+name = "flash_engine"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Amin Magerramov"]
+repository = "https://github.com/mouzor/flashner"
+readme = "../../README.md"
+keywords = ["ner", "pii", "nlp", "simd", "crf"]
+categories = ["text-processing", "science"]
+description = "Rust + x86_64 VNNI/T-MAC inference engine for FlashNER (.fln)"
+
+[lib]
+name = "flash_engine"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+python = ["dep:pyo3"]
+
+[dependencies]
+pyo3 = { version = "0.23", optional = true, features = ["extension-module", "abi3-py310"] }

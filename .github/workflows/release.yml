@@ -1,0 +1,179 @@
+name: Release & Publish
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  sdist:
+    name: Source Distribution
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build slim sdist (without bundled binaries)
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-sdist
+          path: dist/*.tar.gz
+
+  wheels:
+    name: Build Wheel (${{ matrix.target_label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target_label: linux-x86_64
+            args: --release --out dist --compatibility manylinux_2_28
+          - os: ubuntu-24.04-arm
+            target_label: linux-aarch64
+            args: --release --out dist --compatibility manylinux_2_28
+          - os: windows-latest
+            target_label: win-amd64
+            args: --release --out dist
+          - os: macos-14
+            target_label: macos-arm64
+            args: --release --out dist
+          - os: macos-13
+            target_label: macos-x86_64
+            args: --release --out dist
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Stage bundled INT8 model weights
+        shell: bash
+        run: |
+          mkdir -p src/flashner/_bundled
+          cp models/flashner.fln src/flashner/_bundled/flashner.fln
+      - name: Build abi3 release wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          args: ${{ matrix.args }}
+      - name: Verify built wheel
+        shell: bash
+        run: |
+          python -c "
+          import glob, zipfile
+          whls = glob.glob('dist/*.whl')
+          assert whls, 'No wheels built'
+          with zipfile.ZipFile(whls[0]) as zf:
+              names = zf.namelist()
+          assert 'flashner/_bundled/flashner.fln' in names, 'Missing bundled .fln'
+          assert any(n.startswith('flashner/_flash_engine') for n in names), 'Missing native ext'
+          print('Verified:', whls[0], len(names), 'entries')
+          "
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.target_label }}
+          path: dist/*.whl
+
+  native-sdk:
+    name: Native C/CLI SDK (${{ matrix.target_label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target_label: linux-x86_64
+            archive_ext: tar.gz
+          - os: ubuntu-24.04-arm
+            target_label: linux-aarch64
+            archive_ext: tar.gz
+          - os: windows-latest
+            target_label: windows-x86_64
+            archive_ext: zip
+          - os: macos-14
+            target_label: macos-arm64
+            archive_ext: tar.gz
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release CLI and shared library
+        run: cargo build --release -p flash_cli -p flash_engine
+      - name: Package native SDK archive
+        shell: bash
+        run: |
+          PKG="flashner-native-${{ matrix.target_label }}"
+          rm -rf "$PKG" dist-native && mkdir -p "$PKG/bin" "$PKG/lib" "$PKG/include" "$PKG/models" dist-native
+          cp include/flash_engine.h "$PKG/include/"
+          cp models/flashner.fln models/flashner_int4.fln "$PKG/models/"
+          cp LICENSE README.md "$PKG/"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp target/release/flashner-bench.exe "$PKG/bin/"
+            cp target/release/flash_engine.dll "$PKG/lib/"
+            if [ -f target/release/flash_engine.dll.lib ]; then cp target/release/flash_engine.dll.lib "$PKG/lib/"; fi
+            7z a -tzip "dist-native/${PKG}.zip" "$PKG"
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            cp target/release/flashner-bench "$PKG/bin/"
+            cp target/release/libflash_engine.dylib "$PKG/lib/"
+            tar -czf "dist-native/${PKG}.tar.gz" "$PKG"
+          else
+            cp target/release/flashner-bench "$PKG/bin/"
+            cp target/release/libflash_engine.so "$PKG/lib/"
+            tar -czf "dist-native/${PKG}.tar.gz" "$PKG"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.target_label }}
+          path: dist-native/*
+
+  github-release:
+    name: Publish GitHub Release
+    needs: [sdist, wheels, native-sdk]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Collect release assets & SHA256SUMS
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          find artifacts -type f \( -name '*.whl' -o -name '*.tar.gz' -o -name '*.zip' \) -exec cp {} release-assets/ \;
+          cp models/flashner.fln models/flashner_int4.fln include/flash_engine.h release-assets/
+          (cd release-assets && sha256sum * > SHA256SUMS.txt)
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
+
+  pypi-publish:
+    name: Publish to PyPI
+    needs: [sdist, wheels]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/flashner
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: pypi-assets
+      - name: Flatten distributions
+        shell: bash
+        run: |
+          mkdir -p dist
+          find pypi-assets -type f \( -name '*.whl' -o -name '*.tar.gz' \) -exec cp {} dist/ \;
+      - name: Publish distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1

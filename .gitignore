@@ -1,0 +1,43 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Rust / C++
+target/
+CMakeFiles/
+CMakeCache.txt
+cmake_build*/
+*.so
+*.pyd
+*.dll
+*.exe
+*.obj
+*.lib
+*.pdb
+
+# Large artifacts / checkpoints / local data caches
+models/*.pt
+*.pt
+*.pth
+*.safetensors
+*.onnx
+*.bin
+*.xml
+checkpoints/
+data/
+wandb/
+logs/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

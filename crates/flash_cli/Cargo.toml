@@ -1,0 +1,17 @@
+[package]
+name = "flash_cli"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Amin Magerramov"]
+repository = "https://github.com/mouzor/flashner"
+keywords = ["ner", "pii", "nlp", "simd", "cli"]
+categories = ["command-line-utilities", "text-processing"]
+description = "Native CLI and microbenchmark runner for FlashNER"
+
+[[bin]]
+name = "flashner-bench"
+path = "src/main.rs"
+
+[dependencies]
+flash_engine = { path = "../flash_engine" }

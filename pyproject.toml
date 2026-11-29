@@ -1,0 +1,70 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "flashner"
+version = "0.1.0"
+description = "FlashNER: Outlier-Free Bidirectional Delta Memory with Semi-Markov CRF and Zero-Dependency Rust/SIMD Inference"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Amin Magerramov" }]
+keywords = ["ner", "pii", "redaction", "anonymization", "nlp", "rust", "simd"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Security",
+    "Topic :: Text Processing :: Linguistic",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/mouzor/flashner"
+Repository = "https://github.com/mouzor/flashner"
+Issues = "https://github.com/mouzor/flashner/issues"
+
+[project.scripts]
+flashner = "flashner.cli:main"
+
+[project.optional-dependencies]
+train = [
+    "torch>=2.4",
+    "transformers>=4.45",
+    "datasets>=3.0",
+    "accelerate>=1.0",
+    "safetensors>=0.4",
+]
+dev = [
+    "pytest>=8.0",
+    "psutil>=5.9",
+    "maturin>=1.7",
+]
+
+[tool.maturin]
+manifest-path = "crates/flash_engine/Cargo.toml"
+python-source = "src"
+module-name = "flashner._flash_engine"
+features = ["python"]
+strip = true
+include = [
+    { path = "LICENSE", format = ["sdist", "wheel"] },
+    { path = "include/flash_engine.h", format = "sdist" },
+]
+exclude = [
+    { path = "src/flashner/_bundled/*.fln", format = "sdist" },
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

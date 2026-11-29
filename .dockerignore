@@ -1,0 +1,13 @@
+.git/
+.venv/
+.pytest_cache/
+__pycache__/
+*.pyc
+target/
+dist/
+logs/
+data/
+checkpoints/
+models/*.pt
+.licenses/
+src/flashner/_bundled/*.fln

@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-engine:
+    name: Rust Engine & CLI
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting, lints, tests, and CLI self-test
+        run: |
+          cargo fmt --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --release --workspace
+          cargo build --release -p flash_cli
+          ./target/release/flashner-bench --verify-kernels
+
+  python-tests:
+    name: Python Tests (${{ matrix.os }} / py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.10"
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.12"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install dev dependencies and build extension
+        shell: bash
+        run: |
+          python -m venv .venv
+          if [ -f .venv/Scripts/python.exe ]; then
+            VENV_PY="$PWD/.venv/Scripts/python.exe"
+          else
+            VENV_PY="$PWD/.venv/bin/python"
+          fi
+          "$VENV_PY" -m pip install --upgrade pip
+          "$VENV_PY" -m pip install maturin pytest psutil
+          VIRTUAL_ENV="$PWD/.venv" "$VENV_PY" -m maturin develop --manifest-path crates/flash_engine/Cargo.toml --features python --release
+
+      - name: Install optional ML dependencies (CPU parity suite)
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        shell: bash
+        run: |
+          .venv/bin/python -m pip install numpy
+          .venv/bin/python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Run pytest suite and quickstart self-test
+        shell: bash
+        run: |
+          if [ -f .venv/Scripts/python.exe ]; then
+            VENV_PY="$PWD/.venv/Scripts/python.exe"
+          else
+            VENV_PY="$PWD/.venv/bin/python"
+          fi
+          "$VENV_PY" -m pytest -v
+          "$VENV_PY" examples/quickstart.py --verify-kernels
