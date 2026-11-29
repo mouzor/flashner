@@ -173,6 +173,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          find pypi-assets -type f \( -name '*.whl' -o -name '*.tar.gz' \) -exec cp {} dist/ \;
+          find pypi-assets/dist-sdist pypi-assets/wheel-* -type f \( -name '*.whl' -o -name '*.tar.gz' \) -exec cp {} dist/ \;
+          ls -lh dist/
       - name: Publish distributions to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
