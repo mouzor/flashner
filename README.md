@@ -8,8 +8,9 @@
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-3776ab.svg)](https://pypi.org/project/flashner/)
 [![Runtime Deps](https://img.shields.io/badge/runtime%20deps-0-2da44e.svg)](pyproject.toml)
 [![Languages](https://img.shields.io/badge/languages-24-8250df.svg)](#models--supported-languages)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Paper](https://img.shields.io/badge/paper-10.5281%2Fzenodo.25108846-1682D4.svg)](https://doi.org/10.5281/zenodo.25108846)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)<br/>
+[![Katana Paper](https://img.shields.io/badge/paper%20(Katana)-10.5281%2Fzenodo.25108846-1682D4.svg)](https://doi.org/10.5281/zenodo.25108846)
+[![FlashNER Paper](https://img.shields.io/badge/paper%20(FlashNER)-10.5281%2Fzenodo.24652095-1682D4.svg)](https://doi.org/10.5281/zenodo.24652095)
 
 [**Quickstart**](#quickstart) · [**Performance**](#performance) · [**Accuracy**](#accuracy) · [**Usage**](#usage) · [**Models & Languages**](#models--supported-languages) · [**C / Rust API**](#c--c--go--rust-embedding-c99-abi) · [**How it works**](#how-it-works)
 
