@@ -642,10 +642,13 @@ mod tests {
     const U2_NGRAM_MODULO: u32 = 65_535;
 
     fn read_u16_le(path: &str) -> Vec<u16> {
-        std::fs::read(path)
-            .unwrap()
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        let bytes = std::fs::read(path).unwrap();
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
             .collect()
     }
 

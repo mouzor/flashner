@@ -195,7 +195,7 @@ pub fn apply_bent_sign_inplace(x: &mut [f32], block_size: usize) {
 pub fn apply_bent_sign_scalar(x: &mut [f32], block_size: usize) {
     match block_size {
         256 => {
-            for blk in x.chunks_exact_mut(256) {
+            for blk in x.as_chunks_mut::<256>().0 {
                 for (v, &m) in blk.iter_mut().zip(BENT_SIGN_MASK_256.0.iter()) {
                     if m != 0 {
                         *v = -*v;
@@ -204,7 +204,7 @@ pub fn apply_bent_sign_scalar(x: &mut [f32], block_size: usize) {
             }
         }
         64 | 128 => {
-            for blk in x.chunks_exact_mut(64) {
+            for blk in x.as_chunks_mut::<64>().0 {
                 for (v, &m) in blk.iter_mut().zip(BENT_SIGN_MASK_64.0.iter()) {
                     if m != 0 {
                         *v = -*v;
