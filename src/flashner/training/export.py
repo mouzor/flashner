@@ -10,20 +10,22 @@ from typing import Any, Sequence
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 from .config import FlashConfig
-from .modeling import FlashDeltaSemiCRF, shift_channels, unit_rms
+from .modeling import FlashDeltaSemiCRF, shift_channels
 from .quant_algebra import (
     HadamardQuantLinear,
+    dequantize_emb_u4_zp8,
     fwht_blocks,
     fwht_blocks_numpy,
     pack_i8_vnni_tile,
     pack_u4_tmac_lut,
+    quantize_emb_u4_zp8,
     unpack_i8_vnni_tile,
 )
 from .semi_crf import stitch_document_chunks, viterbi_decode_chunk
-from .tokenizer import NUM_NGRAMS, PtrHashTable, encode_text_with_mphf
+from .tokenizer import NUM_NGRAMS, PtrHashTable, default_u2_aux_tables, encode_text_with_mphf
+from .u2_stem import U2AuxTables
 
 FLN_MAGIC = b"FLNR\x01\x00\x00\x00"
 HEADER_STRUCT = struct.Struct("<IIIIQQQQQ")  # 56 bytes (+ 8B magic = 64B header)
@@ -37,9 +39,35 @@ DTYPE_U8 = 4
 DTYPE_I8_VNNI_TILE = 5
 DTYPE_U4_TMAC_LUT = 6
 
+U2_AUX_TENSOR_SPECS: tuple[tuple[str, int, int], ...] = (
+    ("u2_cjk_lo", 20992 * 2, DTYPE_U16),    # 41,984 B
+    ("u2_cjk_hi", 10496, DTYPE_U8),         # 10,496 B
+    ("u2_exta_start", 222 * 2, DTYPE_U16),  #    444 B
+    ("u2_exta_rad", 222, DTYPE_U8),         #    222 B
+    ("u2_nfd_cp", 1128 * 2, DTYPE_U16),     #  2,256 B
+    ("u2_nfd_base", 1128 * 2, DTYPE_U16),   #  2,256 B
+    ("u2_nfd_mark", 1128, DTYPE_U8),        #  1,128 B
+)
+
 
 def _align64(n: int) -> int:
     return (n + 63) & ~63
+
+
+def bent_sign_vector(block: int) -> np.ndarray:
+    """Maiorana-McFarland sign code s(k) = (-1)^{k0k1 ^ k2k3 ^ ...} (b=256: 4 pairs, b=64: 3 pairs).
+
+    b=128 has no bent function; we use the semi-bent concatenation [s64, s64] (|H s| in {0, sqrt2}),
+    exactly matching the Rust engine's `apply_bent_sign_inplace`.
+    """
+    if block == 128:
+        return np.tile(bent_sign_vector(64), 2)
+    pairs = {256: 4, 64: 3}[block]
+    k = np.arange(block)
+    par = np.zeros(block, dtype=np.int64)
+    for b in range(pairs):
+        par ^= ((k >> (2 * b)) & 1) & ((k >> (2 * b + 1)) & 1)
+    return np.where(par != 0, -1.0, 1.0).astype(np.float32)
 
 
 class FlnWriter:
@@ -64,13 +92,11 @@ class FlnWriter:
 
         cur_off = data_offset
         entries = bytearray()
-        payloads: list[bytes] = []
         for name, dtype_code, shape, raw in self.tensors:
             ndim = len(shape)
             s = list(shape) + [0] * (4 - ndim)
             name_b = name.encode("utf-8").ljust(40, b"\x00")
             entries.extend(ENTRY_STRUCT.pack(name_b, dtype_code, ndim, s[0], s[1], s[2], s[3], cur_off, len(raw)))
-            payloads.append(raw)
             cur_off = _align64(cur_off + len(raw))
 
         total_size = cur_off
@@ -134,15 +160,25 @@ def build_act_scale_calib_batches(
     cfg: FlashConfig,
     max_batches: int = 24,
     batch_size: int = 48,
+    u2_aux: U2AuxTables | None = None,
 ) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
     """Build tokenized calibration batches for static rotated activation scale estimation."""
     lex_l, inv_l, ng_l, or_l, vl_l = [], [], [], [], []
     max_m = cfg.max_chunk_tokens
+    aux = (u2_aux if u2_aux is not None else default_u2_aux_tables()) if cfg.stem_mode == "u2" else None
     for row in rows:
         txt = str(row.get("text", ""))
         if not txt:
             continue
-        enc = encode_text_with_mphf(txt, mphf, max_words=cfg.max_chunk_tokens, stride=cfg.stride_tokens)
+        enc = encode_text_with_mphf(
+            txt,
+            mphf,
+            max_words=cfg.max_chunk_tokens,
+            stride=cfg.stride_tokens,
+            stem_mode=cfg.stem_mode,
+            u2_aux=aux,
+            ngram_vocab_size=cfg.ngram_vocab_size,
+        )
         for ci in range(enc["num_chunks"]):
             vl = int(enc["valid_lens"][ci])
             if vl <= 0:
@@ -227,22 +263,37 @@ def export_model_to_fln(
     mphf: PtrHashTable,
     out_path: Path,
     use_int4: bool = False,
+    keep_heads_int8: bool | None = None,
+    u2_tables_dir: Path | None = None,
 ) -> int:
-    """Export trained FlashDeltaSemiCRF + PtrHash MPHF to a 64-byte aligned `.fln` file."""
+    """Export trained FlashDeltaSemiCRF + PtrHash MPHF (+ U2-Stem v2 tables if `u2`) to `.fln`."""
     m = model.cpu().eval()
     cfg = m.cfg
+    eff_keep_heads_int8 = cfg.keep_heads_int8 if keep_heads_int8 is None else bool(keep_heads_int8)
+    head_int4 = use_int4 and (not eff_keep_heads_int8)
+
     meta = cfg.to_dict()
     meta["num_buckets"] = int(mphf.num_buckets)
     meta["num_slots"] = int(mphf.num_slots)
     meta["quant_mode"] = "int4_tmac" if use_int4 else "int8_vnni"
+    meta["keep_heads_int8"] = eff_keep_heads_int8
+    meta["lex_quant"] = "u4_zp8" if cfg.lex_bits == 4 else "u8_zp128"
+    if cfg.stem_mode == "u2":
+        meta["u2_stem_version"] = 2
 
     writer = FlnWriter(meta)
     writer.add_tensor("mphf_pilots", mphf.pilots.astype(np.uint16), DTYPE_U16)
     writer.add_tensor("lex_fp", mphf.slot_fps.astype(np.int32), DTYPE_I32)
 
-    lex_u8, lex_sc = _quantize_emb_u8_zp128(m.stem.lex_emb.weight.detach().numpy())
-    writer.add_tensor("lex_emb", lex_u8, DTYPE_U8)
-    writer.add_tensor("lex_scale", lex_sc, DTYPE_F16)
+    lex_w = m.stem.lex_emb.weight.detach().numpy()
+    if cfg.lex_bits == 4:
+        lex_packed, lex_sc = quantize_emb_u4_zp8(lex_w)
+        writer.add_tensor("lex_emb", lex_packed, DTYPE_U8)
+        writer.add_tensor("lex_scale", lex_sc, DTYPE_F16)
+    else:
+        lex_u8, lex_sc = _quantize_emb_u8_zp128(lex_w)
+        writer.add_tensor("lex_emb", lex_u8, DTYPE_U8)
+        writer.add_tensor("lex_scale", lex_sc, DTYPE_F16)
 
     ng_u8, ng_sc = _quantize_emb_u8_zp128(m.stem.ngram_emb.weight.detach().numpy())
     writer.add_tensor("ngram_emb", ng_u8, DTYPE_U8)
@@ -256,8 +307,21 @@ def export_model_to_fln(
     writer.add_tensor("hnet_gate_w", m.stem.hnet_gate.weight.detach().numpy().squeeze(0).astype(np.float32), DTYPE_F32)
     writer.add_tensor("hnet_gate_b", m.stem.hnet_gate.bias.detach().numpy().astype(np.float32), DTYPE_F32)
 
-    _add_quant_linear(writer, "scout_fc1", m.scout.fc1, use_int4=use_int4)
-    _add_quant_linear(writer, "scout_fc2", m.scout.fc2, use_int4=use_int4)
+    if cfg.stem_mode == "u2":
+        tdir = Path(u2_tables_dir) if u2_tables_dir is not None else (Path(__file__).resolve().parent / "tables")
+        raw_total = 0
+        for tname, expected_bytes, dt_code in U2_AUX_TENSOR_SPECS:
+            raw_b = (tdir / f"{tname}.bin").read_bytes()
+            if len(raw_b) != expected_bytes:
+                raise ValueError(f"U2 table '{tname}.bin' size mismatch: got {len(raw_b)} B, expected {expected_bytes} B")
+            raw_total += len(raw_b)
+            np_dt = np.uint16 if dt_code == DTYPE_U16 else np.uint8
+            writer.add_tensor(tname, np.frombuffer(raw_b, dtype=np_dt), dt_code)
+        if raw_total != 58786:
+            raise ValueError(f"Unexpected U2 auxiliary table byte sum: {raw_total}")
+
+    _add_quant_linear(writer, "scout_fc1", m.scout.fc1, use_int4=head_int4)
+    _add_quant_linear(writer, "scout_fc2", m.scout.fc2, use_int4=head_int4)
     writer.add_tensor("scout_head_w", m.scout.head.weight.detach().numpy().squeeze(0).astype(np.float32), DTYPE_F32)
     writer.add_tensor("scout_head_b", m.scout.head.bias.detach().numpy().astype(np.float32), DTYPE_F32)
 
@@ -273,11 +337,11 @@ def export_model_to_fln(
         _add_quant_linear(writer, f"{pfx}.ffn_up", layer.ffn.up, use_int4=use_int4)
         _add_quant_linear(writer, f"{pfx}.ffn_down", layer.ffn.down, use_int4=use_int4)
 
-    _add_quant_linear(writer, "crf_proj", m.crf_proj, use_int4=use_int4)
+    _add_quant_linear(writer, "crf_proj", m.crf_proj, use_int4=head_int4)
     writer.add_tensor("width_emb", m.width_emb.detach().numpy().astype(np.float32), DTYPE_F32)
     writer.add_tensor("crf_trans", m.crf_trans.detach().numpy().astype(np.float32), DTYPE_F32)
 
-    _add_quant_linear(writer, "crf_ner_proj", m.crf_ner_proj, use_int4=use_int4)
+    _add_quant_linear(writer, "crf_ner_proj", m.crf_ner_proj, use_int4=head_int4)
     writer.add_tensor("ner_width_emb", m.ner_width_emb.detach().numpy().astype(np.float32), DTYPE_F32)
     writer.add_tensor("ner_crf_trans", m.ner_crf_trans.detach().numpy().astype(np.float32), DTYPE_F32)
 
@@ -304,6 +368,28 @@ class FlnReferenceEngine:
             name = name_b.split(b"\x00", 1)[0].decode("utf-8")
             shape = tuple([s0, s1, s2, s3][:ndim])
             self.tensors[name] = (dt, shape, mv[off : off + blen])
+
+        if "u2_cjk_lo" in self.tensors:
+            self.stem_mode = "u2"
+            self.cfg.stem_mode = "u2"
+            self.u2_aux: U2AuxTables | None = U2AuxTables(
+                cjk_lo=self._arr("u2_cjk_lo", np.uint16),
+                cjk_hi=self._arr("u2_cjk_hi", np.uint8),
+                exta_start=self._arr("u2_exta_start", np.uint16),
+                exta_rad=self._arr("u2_exta_rad", np.uint8),
+                nfd_cp=self._arr("u2_nfd_cp", np.uint16),
+                nfd_base=self._arr("u2_nfd_base", np.uint16),
+                nfd_mark=self._arr("u2_nfd_mark", np.uint8),
+            )
+        else:
+            self.stem_mode = "v1"
+            self.cfg.stem_mode = "v1"
+            self.u2_aux = None
+
+        _, lex_shape, _ = self.tensors["lex_emb"]
+        self.is_lex_u4 = len(lex_shape) == 2 and lex_shape[1] == (self.cfg.d_lex // 2)
+        if self.is_lex_u4:
+            self.cfg.lex_bits = 4
 
         self.mphf = PtrHashTable(
             num_buckets=int(self.meta.get("num_buckets", self.cfg.mphf_buckets)),
@@ -332,8 +418,14 @@ class FlnReferenceEngine:
         w_scale = eff_sc / sx
         bias = self._f32(f"{prefix}.bias")
 
-        fwht_sz = 256 if k % 256 == 0 else (64 if k % 64 == 0 else 1)
-        x_rot = fwht_blocks_numpy(x, fwht_sz) if fwht_sz > 1 else np.asarray(x, dtype=np.float32)
+        fwht_sz = self._fwht_size_for(prefix, k)
+        x_in = np.asarray(x, dtype=np.float32)
+        if f"{prefix}.pre_sign" in self.tensors:
+            ps = self._f32(f"{prefix}.pre_sign").reshape(-1)
+            x_in = x_in * np.tile(ps, k // ps.shape[0])
+        elif self._is_bent_target(prefix):
+            x_in = x_in * np.tile(bent_sign_vector(fwht_sz), k // fwht_sz)
+        x_rot = fwht_blocks_numpy(x_in, fwht_sz) if fwht_sz > 1 else x_in
         orig_shape = x_rot.shape
         x_2d = x_rot.reshape(-1, k)
         if act_sc > 0.0:
@@ -369,16 +461,40 @@ class FlnReferenceEngine:
     def _unit_rms(x: np.ndarray, eps: float = 1e-5) -> np.ndarray:
         return x * (1.0 / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + eps))
 
-    def _run_crf_head(self, h_rms: np.ndarray, prefix: str, w_emb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def _flag(self, name: str) -> bool:
+        v = self.meta.get(name, False)
+        return bool(v) if not isinstance(v, (int, float)) else v != 0
+
+    def _fwht_size_for(self, prefix: str, k: int) -> int:
+        if prefix.endswith(".delta_out") and self._flag("delta_fwht128") and k % 128 == 0:
+            return 128
+        return 256 if k % 256 == 0 else (64 if k % 64 == 0 else 1)
+
+    def _is_bent_target(self, prefix: str) -> bool:
+        if not self._flag("bent_presign"):
+            return False
+        return prefix.endswith(".ffn_down") or prefix in ("stem_proj", "scout_fc2")
+
+    def _width_emb_or_none(self, name: str) -> np.ndarray | None:
+        if self._flag("width_folded") or name not in self.tensors:
+            return None
+        return self._f32(name)
+
+    def _run_crf_head(self, h_rms: np.ndarray, prefix: str, w_emb: np.ndarray | None) -> tuple[np.ndarray, np.ndarray]:
         m = h_rms.shape[0]
         c_dim, w_dim, ds = self.cfg.num_labels, self.cfg.max_span, self.cfg.d_span
         hp = self._qlinear(prefix, h_rms)
+
+        uw_off = 2 * c_dim + 1
+        qs_off = uw_off + w_dim * c_dim
+        ke_off = qs_off + c_dim * ds
+
         u_s = hp[:, 0:c_dim]
         u_e = hp[:, c_dim : 2 * c_dim]
         psi_o = hp[:, 2 * c_dim]
-        u_w = hp[:, 7 : 7 + w_dim * c_dim].reshape(m, w_dim, c_dim)
-        qs = hp[:, 67 : 67 + c_dim * ds].reshape(m, c_dim, ds)
-        ke = hp[:, 211 : 211 + c_dim * ds].reshape(m, c_dim, ds)
+        u_w = hp[:, uw_off : uw_off + w_dim * c_dim].reshape(m, w_dim, c_dim)
+        qs = hp[:, qs_off : qs_off + c_dim * ds].reshape(m, c_dim, ds)
+        ke = hp[:, ke_off : ke_off + c_dim * ds].reshape(m, c_dim, ds)
 
         scale_ds = 1.0 / math.sqrt(float(ds))
         psi_span = np.full((m, w_dim, c_dim), -1.0e4, dtype=np.float32)
@@ -386,7 +502,7 @@ class FlnReferenceEngine:
             lim = m - d
             if lim <= 0:
                 break
-            ke_w = ke[d : d + lim] + w_emb[d][None, :, :]
+            ke_w = ke[d : d + lim] + (w_emb[d][None, :, :] if w_emb is not None else 0.0)
             dot = np.sum(qs[:lim] * ke_w, axis=-1) * scale_ds
             psi_span[:lim, d, :] = u_s[:lim] + u_e[d : d + lim] + u_w[:lim, d, :] + dot
         return psi_span, psi_o
@@ -405,9 +521,13 @@ class FlnReferenceEngine:
         if m == 0:
             return {"skipped": True, "scout_logit": -100.0, "spans": [], "spans_ner": []}
 
-        lex_u8 = self._arr("lex_emb", np.uint8)
-        lex_sc = self._f16_as_f32("lex_scale")
-        e_lex = ((lex_u8[lex_slots].astype(np.int32) - 128).astype(np.float32) * lex_sc[lex_slots, None]) * in_vocab[:, None].astype(np.float32)
+        lex_raw = self._arr("lex_emb", np.uint8)
+        lex_sc_f16 = self._arr("lex_scale", np.float16)
+        if self.is_lex_u4:
+            e_lex = dequantize_emb_u4_zp8(lex_raw[lex_slots], lex_sc_f16[lex_slots]) * in_vocab[:, None].astype(np.float32)
+        else:
+            lex_sc = lex_sc_f16.astype(np.float32)
+            e_lex = ((lex_raw[lex_slots].astype(np.int32) - 128).astype(np.float32) * lex_sc[lex_slots, None]) * in_vocab[:, None].astype(np.float32)
 
         ng_u8 = self._arr("ngram_emb", np.uint8)
         ng_sc = self._f16_as_f32("ngram_scale")
@@ -453,8 +573,8 @@ class FlnReferenceEngine:
 
         for idx in range(self.cfg.n_layers):
             pfx = f"layers.{idx}"
-            k_sz = self.cfg.layer_kernels[idx]
-            dil = self.cfg.layer_dilations[idx]
+            k_sz = self.cfg.layer_kernels[idx] if idx < len(self.cfg.layer_kernels) else 3
+            dil = self.cfg.layer_dilations[idx] if idx < len(self.cfg.layer_dilations) else 1
             h_in = shift_channels(torch.from_numpy(self._unit_rms(x)).unsqueeze(0), k_sz, dil, 32).squeeze(0).numpy()
             qkv = self._qlinear(f"{pfx}.attn_qkv", h_in)
             q = qkv[:, :256].reshape(m, 4, 64).transpose(1, 0, 2)
@@ -489,31 +609,42 @@ class FlnReferenceEngine:
                 bf = 2.0 / (1.0 + np.exp(-np.clip(gt[:, 4:8], -30.0, 30.0)))
                 ab = 1.0 / (1.0 + np.exp(-np.clip(gt[:, 8:12], -30.0, 30.0)))
                 bb = 2.0 / (1.0 + np.exp(-np.clip(gt[:, 12:16], -30.0, 30.0)))
+                pre_write = self._flag("delta_pre_write_read")
                 o_sum = np.zeros_like(vd)
                 st_f = np.zeros((4, 32, 32), dtype=np.float32)
                 for t in range(m):
+                    if pre_write:
+                        o_sum[t] += np.einsum("hvk,hk->hv", st_f, qh[t])
                     sk = np.einsum("hvk,hk->hv", st_f, kh[t])
                     wv = bf[t, :, None] * (vd[t] - af[t, :, None] * sk)
                     st_f = af[t, :, None, None] * st_f + wv[:, :, None] * kh[t, :, None, :]
-                    o_sum[t] += np.einsum("hvk,hk->hv", st_f, qh[t])
+                    if not pre_write:
+                        o_sum[t] += np.einsum("hvk,hk->hv", st_f, qh[t])
                 st_b = np.zeros((4, 32, 32), dtype=np.float32)
                 for t in range(m - 1, -1, -1):
+                    if pre_write:
+                        o_sum[t] += np.einsum("hvk,hk->hv", st_b, qh[t])
                     sk = np.einsum("hvk,hk->hv", st_b, kh[t])
                     wv = bb[t, :, None] * (vd[t] - ab[t, :, None] * sk)
                     st_b = ab[t, :, None, None] * st_b + wv[:, :, None] * kh[t, :, None, :]
-                    o_sum[t] += np.einsum("hvk,hk->hv", st_b, qh[t])
-                x = x + self._qlinear(f"{pfx}.delta_out", self._unit_rms(o_sum.reshape(m, 128)))
+                    if not pre_write:
+                        o_sum[t] += np.einsum("hvk,hk->hv", st_b, qh[t])
+                if self._flag("delta_per_head_rms"):
+                    o_in = self._unit_rms(o_sum).reshape(m, 128)
+                else:
+                    o_in = self._unit_rms(o_sum.reshape(m, 128))
+                x = x + self._qlinear(f"{pfx}.delta_out", o_in)
 
             ff_up = np.clip(self._qlinear(f"{pfx}.ffn_up", self._unit_rms(x)), 0.0, 6.0)
             x = x + self._qlinear(f"{pfx}.ffn_down", self._unit_rms(ff_up))
 
         h_rms = self._unit_rms(x)
-        psi_span, psi_o = self._run_crf_head(h_rms, "crf_proj", self._f32("width_emb"))
+        psi_span, psi_o = self._run_crf_head(h_rms, "crf_proj", self._width_emb_or_none("width_emb"))
         tr_pii = self._f32("crf_trans")
         spans_pii = viterbi_decode_chunk(psi_span, psi_o, tr_pii, m)
 
         if "crf_ner_proj.weight" in self.tensors:
-            psi_span_ner, psi_o_ner = self._run_crf_head(h_rms, "crf_ner_proj", self._f32("ner_width_emb"))
+            psi_span_ner, psi_o_ner = self._run_crf_head(h_rms, "crf_ner_proj", self._width_emb_or_none("ner_width_emb"))
             tr_ner = self._f32("ner_crf_trans")
             spans_ner = viterbi_decode_chunk(psi_span_ner, psi_o_ner, tr_ner, m)
         else:
@@ -531,7 +662,15 @@ class FlnReferenceEngine:
         }
 
     def predict(self, text: str, mode: str = "pii", bypass_scout: bool = False) -> list[dict[str, Any]]:
-        enc = encode_text_with_mphf(text, self.mphf, max_words=self.cfg.max_chunk_tokens, stride=self.cfg.stride_tokens)
+        enc = encode_text_with_mphf(
+            text,
+            self.mphf,
+            max_words=self.cfg.max_chunk_tokens,
+            stride=self.cfg.stride_tokens,
+            stem_mode=self.stem_mode,
+            u2_aux=self.u2_aux,
+            ngram_vocab_size=self.cfg.ngram_vocab_size,
+        )
         n_c = int(enc["num_chunks"])
         if n_c == 0:
             return []
@@ -560,12 +699,40 @@ class FlnReferenceEngine:
         )
 
 
-def build_smoke_test_fln(out_path: Path, seed: int = 20261129) -> tuple[FlashDeltaSemiCRF, PtrHashTable, int]:
+def build_smoke_test_fln(
+    out_path: Path,
+    seed: int = 20261129,
+    stem_mode: str = "v1",
+    n_layers: int = 6,
+    max_span: int = 20,
+    lex_bits: int = 8,
+    use_int4: bool = False,
+) -> tuple[FlashDeltaSemiCRF, PtrHashTable, int]:
     """Build a small deterministic smoke-test `.fln` file for unit and FFI parity tests."""
     torch.manual_seed(seed)
-    words = ["иван", "петров", "москва", "сбербанк", "john", "doe", "london", "google"]
-    cfg = FlashConfig(v_lex=len(words), mphf_buckets=16, mphf_slots=64, quant_mode="int8_vnni")
-    mphf = PtrHashTable.build(words, num_buckets=cfg.mphf_buckets, num_slots=cfg.mphf_slots)
+    words = [
+        "иван", "петров", "москва", "сбербанк", "john", "doe", "london", "google",
+        "espagne", "nguyễn", "北京", "김민준", "دبي", "दिल्ली", "กรุงเทพมหานคร",
+    ]
+    ng_vocab = 65536 if stem_mode == "u2" else 32768
+    delta_l = tuple(range(1, n_layers, 2))
+    kerns = (3, 3, 5, 3, 5, 3, 5, 3)[:n_layers]
+    dils = (1, 1, 1, 2, 1, 1, 2, 1)[:n_layers]
+    cfg = FlashConfig(
+        n_layers=n_layers,
+        delta_layers=delta_l,
+        layer_kernels=kerns,
+        layer_dilations=dils,
+        stem_mode=stem_mode,
+        lex_bits=lex_bits,
+        v_lex=len(words),
+        mphf_buckets=16,
+        mphf_slots=64,
+        ngram_vocab_size=ng_vocab,
+        max_span=max_span,
+        quant_mode="int4_tmac" if use_int4 else "int8_vnni",
+    )
+    mphf = PtrHashTable.build(words, num_buckets=cfg.mphf_buckets, num_slots=cfg.mphf_slots, stem_mode=stem_mode)
     model = FlashDeltaSemiCRF(cfg).eval()
-    sz = export_model_to_fln(model, mphf, out_path, use_int4=False)
+    sz = export_model_to_fln(model, mphf, out_path, use_int4=use_int4)
     return model, mphf, sz

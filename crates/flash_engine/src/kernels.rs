@@ -102,16 +102,23 @@ impl KernelKind {
 
 // Compile-time 8 KB L1 LUTs (`u_k * w_u4` low & high bytes for `u_k in 0..256, w_u4 in 0..16`)
 // enabling multiplication-free `vpshufb` 4-bit T-MAC inner loops.
+#[cfg(target_arch = "x86_64")]
 #[repr(align(64))]
 struct AlignedLut([[u8; 16]; 256]);
 
-const fn build_tmac_lut_lo() -> AlignedLut {
+#[cfg(target_arch = "x86_64")]
+const fn build_tmac_lut<const HI: bool>() -> AlignedLut {
     let mut table = [[0u8; 16]; 256];
     let mut u = 0usize;
     while u < 256 {
         let mut w = 0usize;
         while w < 16 {
-            table[u][w] = ((u * w) & 0xFF) as u8;
+            let prod = u * w;
+            table[u][w] = if HI {
+                (prod >> 8) as u8
+            } else {
+                (prod & 0xFF) as u8
+            };
             w += 1;
         }
         u += 1;
@@ -119,29 +126,166 @@ const fn build_tmac_lut_lo() -> AlignedLut {
     AlignedLut(table)
 }
 
-const fn build_tmac_lut_hi() -> AlignedLut {
-    let mut table = [[0u8; 16]; 256];
-    let mut u = 0usize;
-    while u < 256 {
-        let mut w = 0usize;
-        while w < 16 {
-            table[u][w] = ((u * w) >> 8) as u8;
-            w += 1;
+#[cfg(target_arch = "x86_64")]
+static TMAC_LUT_LO: AlignedLut = build_tmac_lut::<false>();
+#[cfg(target_arch = "x86_64")]
+static TMAC_LUT_HI: AlignedLut = build_tmac_lut::<true>();
+
+// ---------------------------------------------------------------------------
+// 1. In-Register Fast Walsh-Hadamard Transforms (`FWHT-256`, `FWHT-128`, `FWHT-64`)
+//    + Maiorana-McFarland Bent Pre-Sign `D_beta`
+// ---------------------------------------------------------------------------
+
+const fn build_bent_mask<const N: usize>(pairs: usize) -> [u32; N] {
+    let mut out = [0u32; N];
+    let mut k = 0usize;
+    while k < N {
+        let mut p = 0usize;
+        let mut b = 0usize;
+        while b < pairs {
+            p ^= ((k >> (2 * b)) & 1) & ((k >> (2 * b + 1)) & 1);
+            b += 1;
         }
-        u += 1;
+        out[k] = if p != 0 { 0x8000_0000 } else { 0 };
+        k += 1;
     }
-    AlignedLut(table)
+    out
 }
 
-static TMAC_LUT_LO: AlignedLut = build_tmac_lut_lo();
-static TMAC_LUT_HI: AlignedLut = build_tmac_lut_hi();
+#[cfg(target_arch = "x86_64")]
+const fn build_bent_mask_128() -> [u32; 128] {
+    let m64 = build_bent_mask::<64>(3);
+    let mut out = [0u32; 128];
+    let mut i = 0usize;
+    while i < 64 {
+        out[i] = m64[i];
+        out[i + 64] = m64[i];
+        i += 1;
+    }
+    out
+}
 
-// ---------------------------------------------------------------------------
-// 1. In-Register Fast Walsh-Hadamard Transforms (`FWHT-256` & `FWHT-64`)
-// ---------------------------------------------------------------------------
+#[repr(align(32))]
+struct AlignedMask<const N: usize>([u32; N]);
+
+static BENT_SIGN_MASK_256: AlignedMask<256> = AlignedMask(build_bent_mask::<256>(4));
+#[cfg(target_arch = "x86_64")]
+static BENT_SIGN_MASK_128: AlignedMask<128> = AlignedMask(build_bent_mask_128());
+static BENT_SIGN_MASK_64: AlignedMask<64> = AlignedMask(build_bent_mask::<64>(3));
+
+/// Apply Maiorana-McFarland bent pre-sign `D_beta` in-place across blocks of `block_size` (`64`, `128`, or `256`).
+#[inline]
+pub fn apply_bent_sign_inplace(x: &mut [f32], block_size: usize) {
+    debug_assert!(block_size == 256 || block_size == 128 || block_size == 64);
+    debug_assert_eq!(x.len() % block_size, 0);
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            unsafe {
+                apply_bent_sign_avx2(x, block_size);
+            }
+            return;
+        }
+    }
+    apply_bent_sign_scalar(x, block_size);
+}
+
+#[inline]
+pub fn apply_bent_sign_scalar(x: &mut [f32], block_size: usize) {
+    match block_size {
+        256 => {
+            for blk in x.chunks_exact_mut(256) {
+                for (v, &m) in blk.iter_mut().zip(BENT_SIGN_MASK_256.0.iter()) {
+                    if m != 0 {
+                        *v = -*v;
+                    }
+                }
+            }
+        }
+        64 | 128 => {
+            for blk in x.chunks_exact_mut(64) {
+                for (v, &m) in blk.iter_mut().zip(BENT_SIGN_MASK_64.0.iter()) {
+                    if m != 0 {
+                        *v = -*v;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn apply_bent_sign_avx2(x: &mut [f32], block_size: usize) {
+    let ptr = x.as_mut_ptr();
+    let len = x.len();
+    if block_size == 256 {
+        let mask_ptr = BENT_SIGN_MASK_256.0.as_ptr() as *const __m256;
+        let mut off = 0usize;
+        while off + 256 <= len {
+            let bp = ptr.add(off);
+            for j in 0..32 {
+                let m = _mm256_load_ps(mask_ptr.add(j) as *const f32);
+                let v = _mm256_loadu_ps(bp.add(j * 8));
+                _mm256_storeu_ps(bp.add(j * 8), _mm256_xor_ps(v, m));
+            }
+            off += 256;
+        }
+    } else {
+        let mask_ptr = BENT_SIGN_MASK_64.0.as_ptr() as *const __m256;
+        let mut off = 0usize;
+        while off + 64 <= len {
+            let bp = ptr.add(off);
+            for j in 0..8 {
+                let m = _mm256_load_ps(mask_ptr.add(j) as *const f32);
+                let v = _mm256_loadu_ps(bp.add(j * 8));
+                _mm256_storeu_ps(bp.add(j * 8), _mm256_xor_ps(v, m));
+            }
+            off += 64;
+        }
+    }
+}
+
+pub fn fwht_blocks_maybe_bent_inplace(x: &mut [f32], block_size: usize, bent_presign: bool) {
+    if !bent_presign {
+        fwht_blocks_inplace(x, block_size);
+        return;
+    }
+    debug_assert!(block_size == 256 || block_size == 128 || block_size == 64);
+    debug_assert_eq!(x.len() % block_size, 0);
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            unsafe {
+                if block_size == 256 {
+                    for blk in x.as_chunks_mut::<256>().0 {
+                        fwht256_bent_avx2(blk.as_mut_ptr());
+                    }
+                    return;
+                } else if block_size == 128 {
+                    for blk in x.as_chunks_mut::<128>().0 {
+                        fwht128_bent_avx2(blk.as_mut_ptr());
+                    }
+                    return;
+                } else if block_size == 64 {
+                    for blk in x.as_chunks_mut::<64>().0 {
+                        fwht64_bent_avx2(blk.as_mut_ptr());
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    apply_bent_sign_scalar(x, block_size);
+    fwht_blocks_scalar(x, block_size);
+}
 
 pub fn fwht_blocks_inplace(x: &mut [f32], block_size: usize) {
-    debug_assert!(block_size == 256 || block_size == 64);
+    debug_assert!(block_size == 256 || block_size == 128 || block_size == 64);
     debug_assert_eq!(x.len() % block_size, 0);
 
     #[cfg(target_arch = "x86_64")]
@@ -151,6 +295,11 @@ pub fn fwht_blocks_inplace(x: &mut [f32], block_size: usize) {
                 if block_size == 256 {
                     for blk in x.as_chunks_mut::<256>().0 {
                         fwht256_avx2(blk.as_mut_ptr());
+                    }
+                    return;
+                } else if block_size == 128 {
+                    for blk in x.as_chunks_mut::<128>().0 {
+                        fwht128_avx2(blk.as_mut_ptr());
                     }
                     return;
                 } else if block_size == 64 {
@@ -221,15 +370,26 @@ unsafe fn fwht8_in_ymm(mut v: __m256) -> __m256 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn fwht64_avx2(ptr: *mut f32) {
-    let mut r0 = fwht8_in_ymm(_mm256_loadu_ps(ptr));
-    let mut r1 = fwht8_in_ymm(_mm256_loadu_ps(ptr.add(8)));
-    let mut r2 = fwht8_in_ymm(_mm256_loadu_ps(ptr.add(16)));
-    let mut r3 = fwht8_in_ymm(_mm256_loadu_ps(ptr.add(24)));
-    let mut r4 = fwht8_in_ymm(_mm256_loadu_ps(ptr.add(32)));
-    let mut r5 = fwht8_in_ymm(_mm256_loadu_ps(ptr.add(40)));
-    let mut r6 = fwht8_in_ymm(_mm256_loadu_ps(ptr.add(48)));
-    let mut r7 = fwht8_in_ymm(_mm256_loadu_ps(ptr.add(56)));
+unsafe fn fwht64_core_avx2<const BENT: bool>(ptr: *mut f32) {
+    let mp = BENT_SIGN_MASK_64.0.as_ptr() as *const f32;
+    macro_rules! ld8 {
+        ($off:expr) => {{
+            let v = _mm256_loadu_ps(ptr.add($off));
+            if BENT {
+                fwht8_in_ymm(_mm256_xor_ps(v, _mm256_load_ps(mp.add($off))))
+            } else {
+                fwht8_in_ymm(v)
+            }
+        }};
+    }
+    let mut r0 = ld8!(0);
+    let mut r1 = ld8!(8);
+    let mut r2 = ld8!(16);
+    let mut r3 = ld8!(24);
+    let mut r4 = ld8!(32);
+    let mut r5 = ld8!(40);
+    let mut r6 = ld8!(48);
+    let mut r7 = ld8!(56);
 
     macro_rules! bfly {
         ($a:ident, $b:ident) => {{
@@ -264,23 +424,48 @@ unsafe fn fwht64_avx2(ptr: *mut f32) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn fwht128_unscaled_avx2(ptr: *mut f32) {
-    let mut r0 = fwht8_in_ymm(_mm256_loadu_ps(ptr));
-    let mut r1 = fwht8_in_ymm(_mm256_loadu_ps(ptr.add(8)));
-    let mut r2 = fwht8_in_ymm(_mm256_loadu_ps(ptr.add(16)));
-    let mut r3 = fwht8_in_ymm(_mm256_loadu_ps(ptr.add(24)));
-    let mut r4 = fwht8_in_ymm(_mm256_loadu_ps(ptr.add(32)));
-    let mut r5 = fwht8_in_ymm(_mm256_loadu_ps(ptr.add(40)));
-    let mut r6 = fwht8_in_ymm(_mm256_loadu_ps(ptr.add(48)));
-    let mut r7 = fwht8_in_ymm(_mm256_loadu_ps(ptr.add(56)));
-    let mut r8 = fwht8_in_ymm(_mm256_loadu_ps(ptr.add(64)));
-    let mut r9 = fwht8_in_ymm(_mm256_loadu_ps(ptr.add(72)));
-    let mut r10 = fwht8_in_ymm(_mm256_loadu_ps(ptr.add(80)));
-    let mut r11 = fwht8_in_ymm(_mm256_loadu_ps(ptr.add(88)));
-    let mut r12 = fwht8_in_ymm(_mm256_loadu_ps(ptr.add(96)));
-    let mut r13 = fwht8_in_ymm(_mm256_loadu_ps(ptr.add(104)));
-    let mut r14 = fwht8_in_ymm(_mm256_loadu_ps(ptr.add(112)));
-    let mut r15 = fwht8_in_ymm(_mm256_loadu_ps(ptr.add(120)));
+unsafe fn fwht64_avx2(ptr: *mut f32) {
+    fwht64_core_avx2::<false>(ptr);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fwht64_bent_avx2(ptr: *mut f32) {
+    fwht64_core_avx2::<true>(ptr);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fwht128_core_avx2<const BENT: bool, const SCALED: bool>(
+    ptr: *mut f32,
+    mask128: *const f32,
+) {
+    macro_rules! ld8 {
+        ($off:expr) => {{
+            let v = _mm256_loadu_ps(ptr.add($off));
+            if BENT {
+                fwht8_in_ymm(_mm256_xor_ps(v, _mm256_load_ps(mask128.add($off))))
+            } else {
+                fwht8_in_ymm(v)
+            }
+        }};
+    }
+    let mut r0 = ld8!(0);
+    let mut r1 = ld8!(8);
+    let mut r2 = ld8!(16);
+    let mut r3 = ld8!(24);
+    let mut r4 = ld8!(32);
+    let mut r5 = ld8!(40);
+    let mut r6 = ld8!(48);
+    let mut r7 = ld8!(56);
+    let mut r8 = ld8!(64);
+    let mut r9 = ld8!(72);
+    let mut r10 = ld8!(80);
+    let mut r11 = ld8!(88);
+    let mut r12 = ld8!(96);
+    let mut r13 = ld8!(104);
+    let mut r14 = ld8!(112);
+    let mut r15 = ld8!(120);
 
     macro_rules! bfly {
         ($a:ident, $b:ident) => {{
@@ -291,7 +476,6 @@ unsafe fn fwht128_unscaled_avx2(ptr: *mut f32) {
         }};
     }
 
-    // h = 8
     bfly!(r0, r1);
     bfly!(r2, r3);
     bfly!(r4, r5);
@@ -301,7 +485,6 @@ unsafe fn fwht128_unscaled_avx2(ptr: *mut f32) {
     bfly!(r12, r13);
     bfly!(r14, r15);
 
-    // h = 16
     bfly!(r0, r2);
     bfly!(r1, r3);
     bfly!(r4, r6);
@@ -311,7 +494,6 @@ unsafe fn fwht128_unscaled_avx2(ptr: *mut f32) {
     bfly!(r12, r14);
     bfly!(r13, r15);
 
-    // h = 32
     bfly!(r0, r4);
     bfly!(r1, r5);
     bfly!(r2, r6);
@@ -321,39 +503,74 @@ unsafe fn fwht128_unscaled_avx2(ptr: *mut f32) {
     bfly!(r10, r14);
     bfly!(r11, r15);
 
-    // h = 64
-    bfly!(r0, r8);
-    bfly!(r1, r9);
-    bfly!(r2, r10);
-    bfly!(r3, r11);
-    bfly!(r4, r12);
-    bfly!(r5, r13);
-    bfly!(r6, r14);
-    bfly!(r7, r15);
+    if SCALED {
+        let sc = _mm256_set1_ps(core::f32::consts::FRAC_1_SQRT_2 * 0.125);
+        macro_rules! bfly_sc {
+            ($o0:expr, $o1:expr, $a:ident, $b:ident) => {{
+                _mm256_storeu_ps(ptr.add($o0), _mm256_mul_ps(_mm256_add_ps($a, $b), sc));
+                _mm256_storeu_ps(ptr.add($o1), _mm256_mul_ps(_mm256_sub_ps($a, $b), sc));
+            }};
+        }
+        bfly_sc!(0, 64, r0, r8);
+        bfly_sc!(8, 72, r1, r9);
+        bfly_sc!(16, 80, r2, r10);
+        bfly_sc!(24, 88, r3, r11);
+        bfly_sc!(32, 96, r4, r12);
+        bfly_sc!(40, 104, r5, r13);
+        bfly_sc!(48, 112, r6, r14);
+        bfly_sc!(56, 120, r7, r15);
+    } else {
+        bfly!(r0, r8);
+        bfly!(r1, r9);
+        bfly!(r2, r10);
+        bfly!(r3, r11);
+        bfly!(r4, r12);
+        bfly!(r5, r13);
+        bfly!(r6, r14);
+        bfly!(r7, r15);
 
-    _mm256_storeu_ps(ptr, r0);
-    _mm256_storeu_ps(ptr.add(8), r1);
-    _mm256_storeu_ps(ptr.add(16), r2);
-    _mm256_storeu_ps(ptr.add(24), r3);
-    _mm256_storeu_ps(ptr.add(32), r4);
-    _mm256_storeu_ps(ptr.add(40), r5);
-    _mm256_storeu_ps(ptr.add(48), r6);
-    _mm256_storeu_ps(ptr.add(56), r7);
-    _mm256_storeu_ps(ptr.add(64), r8);
-    _mm256_storeu_ps(ptr.add(72), r9);
-    _mm256_storeu_ps(ptr.add(80), r10);
-    _mm256_storeu_ps(ptr.add(88), r11);
-    _mm256_storeu_ps(ptr.add(96), r12);
-    _mm256_storeu_ps(ptr.add(104), r13);
-    _mm256_storeu_ps(ptr.add(112), r14);
-    _mm256_storeu_ps(ptr.add(120), r15);
+        _mm256_storeu_ps(ptr, r0);
+        _mm256_storeu_ps(ptr.add(8), r1);
+        _mm256_storeu_ps(ptr.add(16), r2);
+        _mm256_storeu_ps(ptr.add(24), r3);
+        _mm256_storeu_ps(ptr.add(32), r4);
+        _mm256_storeu_ps(ptr.add(40), r5);
+        _mm256_storeu_ps(ptr.add(48), r6);
+        _mm256_storeu_ps(ptr.add(56), r7);
+        _mm256_storeu_ps(ptr.add(64), r8);
+        _mm256_storeu_ps(ptr.add(72), r9);
+        _mm256_storeu_ps(ptr.add(80), r10);
+        _mm256_storeu_ps(ptr.add(88), r11);
+        _mm256_storeu_ps(ptr.add(96), r12);
+        _mm256_storeu_ps(ptr.add(104), r13);
+        _mm256_storeu_ps(ptr.add(112), r14);
+        _mm256_storeu_ps(ptr.add(120), r15);
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn fwht256_avx2(ptr: *mut f32) {
-    fwht128_unscaled_avx2(ptr);
-    fwht128_unscaled_avx2(ptr.add(128));
+unsafe fn fwht128_avx2(ptr: *mut f32) {
+    fwht128_core_avx2::<false, true>(ptr, core::ptr::null());
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fwht128_bent_avx2(ptr: *mut f32) {
+    fwht128_core_avx2::<true, true>(ptr, BENT_SIGN_MASK_128.0.as_ptr() as *const f32);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fwht256_core_avx2<const BENT: bool>(ptr: *mut f32) {
+    let (mp0, mp1) = if BENT {
+        let mp = BENT_SIGN_MASK_256.0.as_ptr() as *const f32;
+        (mp, mp.add(128))
+    } else {
+        (core::ptr::null(), core::ptr::null())
+    };
+    fwht128_core_avx2::<BENT, false>(ptr, mp0);
+    fwht128_core_avx2::<BENT, false>(ptr.add(128), mp1);
     // Stage h = 128 + fused * 0.0625
     let sc = _mm256_set1_ps(0.0625);
     for j in 0..16 {
@@ -366,6 +583,18 @@ unsafe fn fwht256_avx2(ptr: *mut f32) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fwht256_avx2(ptr: *mut f32) {
+    fwht256_core_avx2::<false>(ptr);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fwht256_bent_avx2(ptr: *mut f32) {
+    fwht256_core_avx2::<true>(ptr);
+}
+
 // ---------------------------------------------------------------------------
 // 2. Minimax Polynomial `exp2f` / `expf` (< 3e-6 rel error) for Windowed-RoPE
 // ---------------------------------------------------------------------------
@@ -374,7 +603,7 @@ unsafe fn fwht256_avx2(ptr: *mut f32) {
 #[allow(clippy::approx_constant)]
 pub fn fast_exp_f32(x: f32) -> f32 {
     // Clamp to avoid IEEE overflow/underflow; compute 2^(x * log2(e)) via degree-4 minimax on [-0.5, 0.5]
-    let xc = x.clamp(-87.0, 88.0);
+    let xc = x.clamp(-85.0, 88.0);
     let t = xc * core::f32::consts::LOG2_E;
     let kf = t.round_ties_even();
     let f = t - kf;
@@ -396,7 +625,7 @@ pub fn fast_exp_f32(x: f32) -> f32 {
 #[allow(clippy::approx_constant)]
 #[inline]
 pub unsafe fn fast_exp_avx2(x: __m256) -> __m256 {
-    let lo = _mm256_set1_ps(-87.0);
+    let lo = _mm256_set1_ps(-85.0);
     let hi = _mm256_set1_ps(88.0);
     let log2e = _mm256_set1_ps(core::f32::consts::LOG2_E);
     let xc = _mm256_min_ps(_mm256_max_ps(x, lo), hi);
@@ -473,7 +702,7 @@ pub fn quantize_activations_u8_scalar(
         let sx = if let Some(s) = fixed_sx {
             s
         } else {
-            let mut max_abs = 1e-7f32;
+            let mut max_abs = 1e-6f32;
             for &v in xr {
                 let av = v.abs();
                 if av > max_abs {
@@ -515,7 +744,7 @@ unsafe fn quantize_activations_u8_avx2(
         let sx = if let Some(s) = fixed_sx {
             s
         } else {
-            let mut vmax = _mm256_set1_ps(1e-7);
+            let mut vmax = _mm256_set1_ps(1e-6);
             let mut c = 0usize;
             while c + 8 <= k {
                 let v = _mm256_loadu_ps(x_ptr.add(c));
@@ -825,28 +1054,14 @@ unsafe fn gemm_vnni_i32_avx2vnni(
         let mut r = 0usize;
         // 6x16 register-tiled `{vex} vpdpbusd` micro-kernel (12 YMM accumulators + 2 weight + 2 broadcast = 16 YMMs).
         while r + 6 <= m {
-            let mut c00 = bc0;
-            let mut c01 = bc1;
-            let mut c10 = bc0;
-            let mut c11 = bc1;
-            let mut c20 = bc0;
-            let mut c21 = bc1;
-            let mut c30 = bc0;
-            let mut c31 = bc1;
-            let mut c40 = bc0;
-            let mut c41 = bc1;
-            let mut c50 = bc0;
-            let mut c51 = bc1;
+            let [mut c00, mut c10, mut c20, mut c30, mut c40, mut c50] = [bc0; 6];
+            let [mut c01, mut c11, mut c21, mut c31, mut c41, mut c51] = [bc1; 6];
 
             if k_groups > 0 {
                 let wp = w_tile_base;
                 let u0 = u_pad.as_ptr().add(r * k_pad4);
                 let u_stride = k_pad4;
                 let rem = k_groups;
-                let mut b0: __m256i;
-                let mut b1: __m256i;
-                let mut a0: __m256i;
-                let mut a1: __m256i;
 
                 core::arch::asm!(
                     "2:",
@@ -881,10 +1096,10 @@ unsafe fn gemm_vnni_i32_avx2vnni(
                     us = in(reg) u_stride,
                     u_mid = out(reg) _,
                     rem = inout(reg) rem => _,
-                    b0 = out(ymm_reg) b0,
-                    b1 = out(ymm_reg) b1,
-                    a0 = out(ymm_reg) a0,
-                    a1 = out(ymm_reg) a1,
+                    b0 = out(ymm_reg) _,
+                    b1 = out(ymm_reg) _,
+                    a0 = out(ymm_reg) _,
+                    a1 = out(ymm_reg) _,
                     c00 = inout(ymm_reg) c00,
                     c01 = inout(ymm_reg) c01,
                     c10 = inout(ymm_reg) c10,
@@ -899,7 +1114,6 @@ unsafe fn gemm_vnni_i32_avx2vnni(
                     c51 = inout(ymm_reg) c51,
                     options(nostack),
                 );
-                let _ = (b0, b1, a0, a1);
             }
 
             store_tile16_i32(acc_out, n, r, col0, valid_cols, c00, c01);
@@ -911,21 +1125,122 @@ unsafe fn gemm_vnni_i32_avx2vnni(
             r += 6;
         }
 
+        // 4x16 tail micro-kernel (covers rem=4 in 1 pass, rem=5 in 4+1=2 passes instead of 3)
+        if r + 4 <= m {
+            let [mut c00, mut c10, mut c20, mut c30] = [bc0; 4];
+            let [mut c01, mut c11, mut c21, mut c31] = [bc1; 4];
+            if k_groups > 0 {
+                let wp = w_tile_base;
+                let u0 = u_pad.as_ptr().add(r * k_pad4);
+                let u2 = u0.add(2 * k_pad4);
+                let u_stride = k_pad4;
+                let rem = k_groups;
+                core::arch::asm!(
+                    "2:",
+                    "vmovdqu {b0}, [{wp}]",
+                    "vmovdqu {b1}, [{wp} + 32]",
+                    "vpbroadcastd {a0}, dword ptr [{u0}]",
+                    "vpbroadcastd {a1}, dword ptr [{u0} + {us}]",
+                    "{{vex}} vpdpbusd {c00}, {a0}, {b0}",
+                    "{{vex}} vpdpbusd {c01}, {a0}, {b1}",
+                    "{{vex}} vpdpbusd {c10}, {a1}, {b0}",
+                    "{{vex}} vpdpbusd {c11}, {a1}, {b1}",
+                    "vpbroadcastd {a0}, dword ptr [{u2}]",
+                    "vpbroadcastd {a1}, dword ptr [{u2} + {us}]",
+                    "{{vex}} vpdpbusd {c20}, {a0}, {b0}",
+                    "{{vex}} vpdpbusd {c21}, {a0}, {b1}",
+                    "{{vex}} vpdpbusd {c30}, {a1}, {b0}",
+                    "{{vex}} vpdpbusd {c31}, {a1}, {b1}",
+                    "add {wp}, 64",
+                    "add {u0}, 4",
+                    "add {u2}, 4",
+                    "dec {rem}",
+                    "jnz 2b",
+                    wp = inout(reg) wp => _,
+                    u0 = inout(reg) u0 => _,
+                    u2 = inout(reg) u2 => _,
+                    us = in(reg) u_stride,
+                    rem = inout(reg) rem => _,
+                    b0 = out(ymm_reg) _,
+                    b1 = out(ymm_reg) _,
+                    a0 = out(ymm_reg) _,
+                    a1 = out(ymm_reg) _,
+                    c00 = inout(ymm_reg) c00,
+                    c01 = inout(ymm_reg) c01,
+                    c10 = inout(ymm_reg) c10,
+                    c11 = inout(ymm_reg) c11,
+                    c20 = inout(ymm_reg) c20,
+                    c21 = inout(ymm_reg) c21,
+                    c30 = inout(ymm_reg) c30,
+                    c31 = inout(ymm_reg) c31,
+                    options(nostack),
+                );
+            }
+            store_tile16_i32(acc_out, n, r, col0, valid_cols, c00, c01);
+            store_tile16_i32(acc_out, n, r + 1, col0, valid_cols, c10, c11);
+            store_tile16_i32(acc_out, n, r + 2, col0, valid_cols, c20, c21);
+            store_tile16_i32(acc_out, n, r + 3, col0, valid_cols, c30, c31);
+            r += 4;
+        }
+
+        // 3x16 tail micro-kernel (covers rem=3 in 1 pass instead of 2+1=2 passes)
+        if r + 3 <= m {
+            let [mut c00, mut c10, mut c20] = [bc0; 3];
+            let [mut c01, mut c11, mut c21] = [bc1; 3];
+            if k_groups > 0 {
+                let wp = w_tile_base;
+                let u0 = u_pad.as_ptr().add(r * k_pad4);
+                let u_stride = k_pad4;
+                let rem = k_groups;
+                core::arch::asm!(
+                    "2:",
+                    "vmovdqu {b0}, [{wp}]",
+                    "vmovdqu {b1}, [{wp} + 32]",
+                    "vpbroadcastd {a0}, dword ptr [{u0}]",
+                    "vpbroadcastd {a1}, dword ptr [{u0} + {us}]",
+                    "{{vex}} vpdpbusd {c00}, {a0}, {b0}",
+                    "{{vex}} vpdpbusd {c01}, {a0}, {b1}",
+                    "vpbroadcastd {a0}, dword ptr [{u0} + 2*{us}]",
+                    "{{vex}} vpdpbusd {c10}, {a1}, {b0}",
+                    "{{vex}} vpdpbusd {c11}, {a1}, {b1}",
+                    "{{vex}} vpdpbusd {c20}, {a0}, {b0}",
+                    "{{vex}} vpdpbusd {c21}, {a0}, {b1}",
+                    "add {wp}, 64",
+                    "add {u0}, 4",
+                    "dec {rem}",
+                    "jnz 2b",
+                    wp = inout(reg) wp => _,
+                    u0 = inout(reg) u0 => _,
+                    us = in(reg) u_stride,
+                    rem = inout(reg) rem => _,
+                    b0 = out(ymm_reg) _,
+                    b1 = out(ymm_reg) _,
+                    a0 = out(ymm_reg) _,
+                    a1 = out(ymm_reg) _,
+                    c00 = inout(ymm_reg) c00,
+                    c01 = inout(ymm_reg) c01,
+                    c10 = inout(ymm_reg) c10,
+                    c11 = inout(ymm_reg) c11,
+                    c20 = inout(ymm_reg) c20,
+                    c21 = inout(ymm_reg) c21,
+                    options(nostack),
+                );
+            }
+            store_tile16_i32(acc_out, n, r, col0, valid_cols, c00, c01);
+            store_tile16_i32(acc_out, n, r + 1, col0, valid_cols, c10, c11);
+            store_tile16_i32(acc_out, n, r + 2, col0, valid_cols, c20, c21);
+            r += 3;
+        }
+
         // 2x16 tail micro-kernel
         while r + 2 <= m {
-            let mut c00 = bc0;
-            let mut c01 = bc1;
-            let mut c10 = bc0;
-            let mut c11 = bc1;
+            let [mut c00, mut c10] = [bc0; 2];
+            let [mut c01, mut c11] = [bc1; 2];
             if k_groups > 0 {
                 let wp = w_tile_base;
                 let u0 = u_pad.as_ptr().add(r * k_pad4);
                 let u1 = u0.add(k_pad4);
                 let rem = k_groups;
-                let mut b0: __m256i;
-                let mut b1: __m256i;
-                let mut a0: __m256i;
-                let mut a1: __m256i;
                 core::arch::asm!(
                     "2:",
                     "vmovdqu {b0}, [{wp}]",
@@ -945,17 +1260,16 @@ unsafe fn gemm_vnni_i32_avx2vnni(
                     u0 = inout(reg) u0 => _,
                     u1 = inout(reg) u1 => _,
                     rem = inout(reg) rem => _,
-                    b0 = out(ymm_reg) b0,
-                    b1 = out(ymm_reg) b1,
-                    a0 = out(ymm_reg) a0,
-                    a1 = out(ymm_reg) a1,
+                    b0 = out(ymm_reg) _,
+                    b1 = out(ymm_reg) _,
+                    a0 = out(ymm_reg) _,
+                    a1 = out(ymm_reg) _,
                     c00 = inout(ymm_reg) c00,
                     c01 = inout(ymm_reg) c01,
                     c10 = inout(ymm_reg) c10,
                     c11 = inout(ymm_reg) c11,
                     options(nostack),
                 );
-                let _ = (b0, b1, a0, a1);
             }
             store_tile16_i32(acc_out, n, r, col0, valid_cols, c00, c01);
             store_tile16_i32(acc_out, n, r + 1, col0, valid_cols, c10, c11);
@@ -970,9 +1284,6 @@ unsafe fn gemm_vnni_i32_avx2vnni(
                 let wp = w_tile_base;
                 let u0 = u_pad.as_ptr().add(r * k_pad4);
                 let rem = k_groups;
-                let mut b0: __m256i;
-                let mut b1: __m256i;
-                let mut a0: __m256i;
                 core::arch::asm!(
                     "2:",
                     "vmovdqu {b0}, [{wp}]",
@@ -987,14 +1298,13 @@ unsafe fn gemm_vnni_i32_avx2vnni(
                     wp = inout(reg) wp => _,
                     u0 = inout(reg) u0 => _,
                     rem = inout(reg) rem => _,
-                    b0 = out(ymm_reg) b0,
-                    b1 = out(ymm_reg) b1,
-                    a0 = out(ymm_reg) a0,
+                    b0 = out(ymm_reg) _,
+                    b1 = out(ymm_reg) _,
+                    a0 = out(ymm_reg) _,
                     c00 = inout(ymm_reg) c00,
                     c01 = inout(ymm_reg) c01,
                     options(nostack),
                 );
-                let _ = (b0, b1, a0);
             }
             store_tile16_i32(acc_out, n, r, col0, valid_cols, c00, c01);
         }
@@ -1059,41 +1369,19 @@ unsafe fn gemm_vnni_i32_avx512vnni(
 
         let mut r = 0usize;
         while r + 6 <= m {
-            let mut z00 = bc0;
-            let mut z01 = bc1;
-            let mut z10 = bc0;
-            let mut z11 = bc1;
-            let mut z20 = bc0;
-            let mut z21 = bc1;
-            let mut z30 = bc0;
-            let mut z31 = bc1;
-            let mut z40 = bc0;
-            let mut z41 = bc1;
-            let mut z50 = bc0;
-            let mut z51 = bc1;
+            let [mut z00, mut z10, mut z20, mut z30, mut z40, mut z50] = [bc0; 6];
+            let [mut z01, mut z11, mut z21, mut z31, mut z41, mut z51] = [bc1; 6];
 
             for kg in 0..k_groups {
                 let b0 = _mm512_loadu_si512(w_tile0.add(kg * 64) as *const __m512i);
                 let b1 = _mm512_loadu_si512(w_tile1.add(kg * 64) as *const __m512i);
-                let u_off = kg * 4;
-                let a0 = _mm512_set1_epi32(
-                    (u_pad.as_ptr().add(r * k_pad4 + u_off) as *const i32).read_unaligned(),
-                );
-                let a1 = _mm512_set1_epi32(
-                    (u_pad.as_ptr().add((r + 1) * k_pad4 + u_off) as *const i32).read_unaligned(),
-                );
-                let a2 = _mm512_set1_epi32(
-                    (u_pad.as_ptr().add((r + 2) * k_pad4 + u_off) as *const i32).read_unaligned(),
-                );
-                let a3 = _mm512_set1_epi32(
-                    (u_pad.as_ptr().add((r + 3) * k_pad4 + u_off) as *const i32).read_unaligned(),
-                );
-                let a4 = _mm512_set1_epi32(
-                    (u_pad.as_ptr().add((r + 4) * k_pad4 + u_off) as *const i32).read_unaligned(),
-                );
-                let a5 = _mm512_set1_epi32(
-                    (u_pad.as_ptr().add((r + 5) * k_pad4 + u_off) as *const i32).read_unaligned(),
-                );
+                let u_base = u_pad.as_ptr().add(r * k_pad4 + kg * 4);
+                let a0 = _mm512_set1_epi32((u_base as *const i32).read_unaligned());
+                let a1 = _mm512_set1_epi32((u_base.add(k_pad4) as *const i32).read_unaligned());
+                let a2 = _mm512_set1_epi32((u_base.add(2 * k_pad4) as *const i32).read_unaligned());
+                let a3 = _mm512_set1_epi32((u_base.add(3 * k_pad4) as *const i32).read_unaligned());
+                let a4 = _mm512_set1_epi32((u_base.add(4 * k_pad4) as *const i32).read_unaligned());
+                let a5 = _mm512_set1_epi32((u_base.add(5 * k_pad4) as *const i32).read_unaligned());
 
                 z00 = _mm512_dpbusd_epi32(z00, a0, b0);
                 z01 = _mm512_dpbusd_epi32(z01, a0, b1);
@@ -1240,32 +1528,18 @@ unsafe fn gemm_vnni_i32_avx2(
 
         let mut r = 0usize;
         while r + 4 <= m {
-            let mut c00 = bc0;
-            let mut c01 = bc1;
-            let mut c10 = bc0;
-            let mut c11 = bc1;
-            let mut c20 = bc0;
-            let mut c21 = bc1;
-            let mut c30 = bc0;
-            let mut c31 = bc1;
+            let [mut c00, mut c10, mut c20, mut c30] = [bc0; 4];
+            let [mut c01, mut c11, mut c21, mut c31] = [bc1; 4];
 
             for kg in 0..k_groups {
                 let wp = w_tile_base.add(kg * 64);
                 let b0 = _mm256_loadu_si256(wp as *const __m256i);
                 let b1 = _mm256_loadu_si256(wp.add(32) as *const __m256i);
-                let u_off = kg * 4;
-                let a0 = _mm256_set1_epi32(
-                    (u_pad.as_ptr().add(r * k_pad4 + u_off) as *const i32).read_unaligned(),
-                );
-                let a1 = _mm256_set1_epi32(
-                    (u_pad.as_ptr().add((r + 1) * k_pad4 + u_off) as *const i32).read_unaligned(),
-                );
-                let a2 = _mm256_set1_epi32(
-                    (u_pad.as_ptr().add((r + 2) * k_pad4 + u_off) as *const i32).read_unaligned(),
-                );
-                let a3 = _mm256_set1_epi32(
-                    (u_pad.as_ptr().add((r + 3) * k_pad4 + u_off) as *const i32).read_unaligned(),
-                );
+                let u_base = u_pad.as_ptr().add(r * k_pad4 + kg * 4);
+                let a0 = _mm256_set1_epi32((u_base as *const i32).read_unaligned());
+                let a1 = _mm256_set1_epi32((u_base.add(k_pad4) as *const i32).read_unaligned());
+                let a2 = _mm256_set1_epi32((u_base.add(2 * k_pad4) as *const i32).read_unaligned());
+                let a3 = _mm256_set1_epi32((u_base.add(3 * k_pad4) as *const i32).read_unaligned());
                 c00 = dpbusd_emul_avx2(c00, a0, b0);
                 c01 = dpbusd_emul_avx2(c01, a0, b1);
                 c10 = dpbusd_emul_avx2(c10, a1, b0);
@@ -1315,12 +1589,105 @@ unsafe fn gemm_u4_i32_tmac_avx2(
     n: usize,
     k: usize,
 ) {
+    // Row blocks of <= 256 keep the per-row `-8 * sum(u)` correction on the stack (0 heap allocs).
+    let k_pad4 = (k + 3) & !3;
+    let mut r0 = 0usize;
+    while r0 < m {
+        let bm = (m - r0).min(TMAC_ROW_BLOCK);
+        gemm_u4_i32_tmac_avx2_block(
+            &u_pad[r0 * k_pad4..(r0 + bm) * k_pad4],
+            w_u4_packed,
+            bias_corr,
+            &mut acc_out[r0 * n..(r0 + bm) * n],
+            bm,
+            n,
+            k,
+        );
+        r0 += bm;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+const TMAC_ROW_BLOCK: usize = 256;
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn tmac_unpack_nibs_avx2(w_ptr: *const u8, nib_mask: __m256i) -> __m256i {
+    let raw16 = _mm_loadu_si128(w_ptr as *const __m128i);
+    let dup = _mm256_broadcastsi128_si256(raw16);
+    let shifted = _mm256_srli_epi16(dup, 4);
+    _mm256_and_si256(_mm256_blend_epi32(dup, shifted, 0xF0), nib_mask)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn tmac_step_row_avx2(
+    ub: usize,
+    nibs: __m256i,
+    slo_a: &mut __m256i,
+    slo_b: &mut __m256i,
+    shi: &mut __m256i,
+) {
+    let llo =
+        _mm256_broadcastsi128_si256(_mm_load_si128(TMAC_LUT_LO.0[ub].as_ptr() as *const __m128i));
+    let lhi =
+        _mm256_broadcastsi128_si256(_mm_load_si128(TMAC_LUT_HI.0[ub].as_ptr() as *const __m128i));
+    let plo = _mm256_shuffle_epi8(llo, nibs);
+    *shi = _mm256_add_epi8(*shi, _mm256_shuffle_epi8(lhi, nibs));
+    *slo_a = _mm256_add_epi16(*slo_a, _mm256_cvtepu8_epi16(_mm256_castsi256_si128(plo)));
+    *slo_b = _mm256_add_epi16(
+        *slo_b,
+        _mm256_cvtepu8_epi16(_mm256_extracti128_si256(plo, 1)),
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn tmac_flush_16k_avx2(
+    slo_a: __m256i,
+    slo_b: __m256i,
+    shi: __m256i,
+    a0: &mut __m256i,
+    a1: &mut __m256i,
+    a2: &mut __m256i,
+    a3: &mut __m256i,
+) {
+    let t_a = _mm256_add_epi16(
+        slo_a,
+        _mm256_slli_epi16(_mm256_cvtepu8_epi16(_mm256_castsi256_si128(shi)), 8),
+    );
+    let t_b = _mm256_add_epi16(
+        slo_b,
+        _mm256_slli_epi16(_mm256_cvtepu8_epi16(_mm256_extracti128_si256(shi, 1)), 8),
+    );
+    *a0 = _mm256_add_epi32(*a0, _mm256_cvtepu16_epi32(_mm256_castsi256_si128(t_a)));
+    *a1 = _mm256_add_epi32(*a1, _mm256_cvtepu16_epi32(_mm256_extracti128_si256(t_a, 1)));
+    *a2 = _mm256_add_epi32(*a2, _mm256_cvtepu16_epi32(_mm256_castsi256_si128(t_b)));
+    *a3 = _mm256_add_epi32(*a3, _mm256_cvtepu16_epi32(_mm256_extracti128_si256(t_b, 1)));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn gemm_u4_i32_tmac_avx2_block(
+    u_pad: &[u8],
+    w_u4_packed: &[u8],
+    bias_corr: &[i32],
+    acc_out: &mut [i32],
+    m: usize,
+    n: usize,
+    k: usize,
+) {
+    debug_assert!(m <= TMAC_ROW_BLOCK);
     let k_pad4 = (k + 3) & !3;
     let n_blocks32 = n.div_ceil(32);
     let nib_mask = _mm256_set1_epi8(0x0F);
 
     // Precompute `-8 * sum_{c=0..k} u_pad[r, c]` once per row `r`
-    let mut neg8_row = vec![0i32; m];
+    let mut neg8_row = [0i32; TMAC_ROW_BLOCK];
     for r in 0..m {
         let u_row = &u_pad[r * k_pad4..r * k_pad4 + k];
         let mut u_sum = 0i32;
@@ -1370,85 +1737,25 @@ unsafe fn gemm_u4_i32_tmac_avx2(
                 let mut shi1 = _mm256_setzero_si256();
 
                 for c in c0..chunk_end {
-                    let raw16 = _mm_loadu_si128(w_blk_base.add(c * 16) as *const __m128i);
-                    let dup = _mm256_broadcastsi128_si256(raw16);
-                    let shifted = _mm256_srli_epi16(dup, 4);
-                    let nibs = _mm256_and_si256(_mm256_blend_epi32(dup, shifted, 0xF0), nib_mask);
-
-                    let ub0 = *u_r0.add(c) as usize;
-                    let llo0 = _mm256_broadcastsi128_si256(_mm_load_si128(
-                        TMAC_LUT_LO.0[ub0].as_ptr() as *const __m128i,
-                    ));
-                    let lhi0 = _mm256_broadcastsi128_si256(_mm_load_si128(
-                        TMAC_LUT_HI.0[ub0].as_ptr() as *const __m128i,
-                    ));
-                    let plo0 = _mm256_shuffle_epi8(llo0, nibs);
-                    shi0 = _mm256_add_epi8(shi0, _mm256_shuffle_epi8(lhi0, nibs));
-                    slo0_a = _mm256_add_epi16(
-                        slo0_a,
-                        _mm256_cvtepu8_epi16(_mm256_castsi256_si128(plo0)),
+                    let nibs = tmac_unpack_nibs_avx2(w_blk_base.add(c * 16), nib_mask);
+                    tmac_step_row_avx2(
+                        *u_r0.add(c) as usize,
+                        nibs,
+                        &mut slo0_a,
+                        &mut slo0_b,
+                        &mut shi0,
                     );
-                    slo0_b = _mm256_add_epi16(
-                        slo0_b,
-                        _mm256_cvtepu8_epi16(_mm256_extracti128_si256(plo0, 1)),
-                    );
-
-                    let ub1 = *u_r1.add(c) as usize;
-                    let llo1 = _mm256_broadcastsi128_si256(_mm_load_si128(
-                        TMAC_LUT_LO.0[ub1].as_ptr() as *const __m128i,
-                    ));
-                    let lhi1 = _mm256_broadcastsi128_si256(_mm_load_si128(
-                        TMAC_LUT_HI.0[ub1].as_ptr() as *const __m128i,
-                    ));
-                    let plo1 = _mm256_shuffle_epi8(llo1, nibs);
-                    shi1 = _mm256_add_epi8(shi1, _mm256_shuffle_epi8(lhi1, nibs));
-                    slo1_a = _mm256_add_epi16(
-                        slo1_a,
-                        _mm256_cvtepu8_epi16(_mm256_castsi256_si128(plo1)),
-                    );
-                    slo1_b = _mm256_add_epi16(
-                        slo1_b,
-                        _mm256_cvtepu8_epi16(_mm256_extracti128_si256(plo1, 1)),
+                    tmac_step_row_avx2(
+                        *u_r1.add(c) as usize,
+                        nibs,
+                        &mut slo1_a,
+                        &mut slo1_b,
+                        &mut shi1,
                     );
                 }
 
-                let t0_a = _mm256_add_epi16(
-                    slo0_a,
-                    _mm256_slli_epi16(_mm256_cvtepu8_epi16(_mm256_castsi256_si128(shi0)), 8),
-                );
-                let t0_b = _mm256_add_epi16(
-                    slo0_b,
-                    _mm256_slli_epi16(_mm256_cvtepu8_epi16(_mm256_extracti128_si256(shi0, 1)), 8),
-                );
-                a00 = _mm256_add_epi32(a00, _mm256_cvtepu16_epi32(_mm256_castsi256_si128(t0_a)));
-                a01 = _mm256_add_epi32(
-                    a01,
-                    _mm256_cvtepu16_epi32(_mm256_extracti128_si256(t0_a, 1)),
-                );
-                a02 = _mm256_add_epi32(a02, _mm256_cvtepu16_epi32(_mm256_castsi256_si128(t0_b)));
-                a03 = _mm256_add_epi32(
-                    a03,
-                    _mm256_cvtepu16_epi32(_mm256_extracti128_si256(t0_b, 1)),
-                );
-
-                let t1_a = _mm256_add_epi16(
-                    slo1_a,
-                    _mm256_slli_epi16(_mm256_cvtepu8_epi16(_mm256_castsi256_si128(shi1)), 8),
-                );
-                let t1_b = _mm256_add_epi16(
-                    slo1_b,
-                    _mm256_slli_epi16(_mm256_cvtepu8_epi16(_mm256_extracti128_si256(shi1, 1)), 8),
-                );
-                a10 = _mm256_add_epi32(a10, _mm256_cvtepu16_epi32(_mm256_castsi256_si128(t1_a)));
-                a11 = _mm256_add_epi32(
-                    a11,
-                    _mm256_cvtepu16_epi32(_mm256_extracti128_si256(t1_a, 1)),
-                );
-                a12 = _mm256_add_epi32(a12, _mm256_cvtepu16_epi32(_mm256_castsi256_si128(t1_b)));
-                a13 = _mm256_add_epi32(
-                    a13,
-                    _mm256_cvtepu16_epi32(_mm256_extracti128_si256(t1_b, 1)),
-                );
+                tmac_flush_16k_avx2(slo0_a, slo0_b, shi0, &mut a00, &mut a01, &mut a02, &mut a03);
+                tmac_flush_16k_avx2(slo1_a, slo1_b, shi1, &mut a10, &mut a11, &mut a12, &mut a13);
 
                 c0 = chunk_end;
             }
@@ -1474,55 +1781,24 @@ unsafe fn gemm_u4_i32_tmac_avx2(
                 let mut sum_hi_32 = _mm256_setzero_si256();
 
                 for c in c0..chunk_end {
-                    let ub = *u_row.get_unchecked(c) as usize;
-                    let lut_lo = _mm256_broadcastsi128_si256(_mm_load_si128(
-                        TMAC_LUT_LO.0[ub].as_ptr() as *const __m128i,
-                    ));
-                    let lut_hi = _mm256_broadcastsi128_si256(_mm_load_si128(
-                        TMAC_LUT_HI.0[ub].as_ptr() as *const __m128i,
-                    ));
-                    let raw16 = _mm_loadu_si128(w_blk_base.add(c * 16) as *const __m128i);
-                    let dup = _mm256_broadcastsi128_si256(raw16);
-                    let shifted = _mm256_srli_epi16(dup, 4);
-                    let nibs = _mm256_and_si256(_mm256_blend_epi32(dup, shifted, 0xF0), nib_mask);
-
-                    let prod_lo = _mm256_shuffle_epi8(lut_lo, nibs);
-                    let prod_hi = _mm256_shuffle_epi8(lut_hi, nibs);
-                    sum_hi_32 = _mm256_add_epi8(sum_hi_32, prod_hi);
-                    sum_lo_0_15 = _mm256_add_epi16(
-                        sum_lo_0_15,
-                        _mm256_cvtepu8_epi16(_mm256_castsi256_si128(prod_lo)),
-                    );
-                    sum_lo_16_31 = _mm256_add_epi16(
-                        sum_lo_16_31,
-                        _mm256_cvtepu8_epi16(_mm256_extracti128_si256(prod_lo, 1)),
+                    let nibs = tmac_unpack_nibs_avx2(w_blk_base.add(c * 16), nib_mask);
+                    tmac_step_row_avx2(
+                        *u_row.get_unchecked(c) as usize,
+                        nibs,
+                        &mut sum_lo_0_15,
+                        &mut sum_lo_16_31,
+                        &mut sum_hi_32,
                     );
                 }
 
-                let hi_0_15 =
-                    _mm256_slli_epi16(_mm256_cvtepu8_epi16(_mm256_castsi256_si128(sum_hi_32)), 8);
-                let hi_16_31 = _mm256_slli_epi16(
-                    _mm256_cvtepu8_epi16(_mm256_extracti128_si256(sum_hi_32, 1)),
-                    8,
-                );
-                let tot_0_15 = _mm256_add_epi16(sum_lo_0_15, hi_0_15);
-                let tot_16_31 = _mm256_add_epi16(sum_lo_16_31, hi_16_31);
-
-                acc0 = _mm256_add_epi32(
-                    acc0,
-                    _mm256_cvtepu16_epi32(_mm256_castsi256_si128(tot_0_15)),
-                );
-                acc1 = _mm256_add_epi32(
-                    acc1,
-                    _mm256_cvtepu16_epi32(_mm256_extracti128_si256(tot_0_15, 1)),
-                );
-                acc2 = _mm256_add_epi32(
-                    acc2,
-                    _mm256_cvtepu16_epi32(_mm256_castsi256_si128(tot_16_31)),
-                );
-                acc3 = _mm256_add_epi32(
-                    acc3,
-                    _mm256_cvtepu16_epi32(_mm256_extracti128_si256(tot_16_31, 1)),
+                tmac_flush_16k_avx2(
+                    sum_lo_0_15,
+                    sum_lo_16_31,
+                    sum_hi_32,
+                    &mut acc0,
+                    &mut acc1,
+                    &mut acc2,
+                    &mut acc3,
                 );
                 c0 = chunk_end;
             }
@@ -1853,7 +2129,7 @@ mod tests {
     #[test]
     fn test_fwht256_and_fwht64_exact_involution() {
         let mut rng = SplitMixRng(42);
-        for &bsz in &[64usize, 256usize] {
+        for &bsz in &[64usize, 128usize, 256usize] {
             let mut x_orig = vec![0.0f32; bsz * 3];
             for v in &mut x_orig {
                 *v = ((rng.next_u64() % 2000) as f32 - 1000.0) * 0.01;
@@ -1876,6 +2152,41 @@ mod tests {
             for i in 0..x_orig.len() {
                 assert!((x_orig[i] - x_simd[i]).abs() <= 1e-5);
             }
+        }
+    }
+
+    #[test]
+    fn test_bent_presign_flat_spectrum_and_equivalence() {
+        for &bsz in &[64usize, 256usize] {
+            let mut s = vec![1.0f32; bsz];
+            apply_bent_sign_inplace(&mut s, bsz);
+            fwht_blocks_inplace(&mut s, bsz);
+            for (idx, &val) in s.iter().enumerate() {
+                assert!(
+                    (val.abs() - 1.0).abs() <= 1e-6,
+                    "Bent spectrum not flat at bsz={bsz} idx={idx}: val={val}"
+                );
+            }
+        }
+
+        let mut rng = SplitMixRng(0xBEEF);
+        for &bsz in &[64usize, 256usize] {
+            let mut x = vec![0.0f32; bsz * 2];
+            let mut w = vec![0.0f32; bsz * 2];
+            for i in 0..x.len() {
+                x[i] = ((rng.next_u64() % 1000) as f32) * 0.01;
+                w[i] = ((rng.next_u64() % 2000) as f32 - 1000.0) * 0.01;
+            }
+            let raw_dot: f32 = x.iter().zip(w.iter()).map(|(a, b)| a * b).sum();
+            let mut x_rot = x.clone();
+            let mut w_rot = w.clone();
+            fwht_blocks_maybe_bent_inplace(&mut x_rot, bsz, true);
+            fwht_blocks_maybe_bent_inplace(&mut w_rot, bsz, true);
+            let rot_dot: f32 = x_rot.iter().zip(w_rot.iter()).map(|(a, b)| a * b).sum();
+            assert!(
+                (raw_dot - rot_dot).abs() <= 1e-3,
+                "Bent FWHT-{bsz} dot mismatch: raw={raw_dot} rot={rot_dot}"
+            );
         }
     }
 }

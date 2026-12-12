@@ -4,8 +4,8 @@ build-backend = "maturin"
 
 [project]
 name = "flashner"
-version = "0.1.0"
-description = "FlashNER: Outlier-Free Bidirectional Delta Memory with Semi-Markov CRF and Zero-Dependency Rust/SIMD Inference"
+version = "0.2.0"
+description = "FlashNER v0.2.0: Sub-18 MiB 24-Language CPU NER & PII Gateway with Zero Runtime Dependencies"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
@@ -32,7 +32,7 @@ dependencies = []
 [project.urls]
 Homepage = "https://github.com/mouzor/flashner"
 Repository = "https://github.com/mouzor/flashner"
-Paper = "https://doi.org/10.5281/zenodo.24652095"
+Paper = "https://doi.org/10.5281/zenodo.25108846"
 Issues = "https://github.com/mouzor/flashner/issues"
 
 [project.scripts]
@@ -61,6 +61,7 @@ strip = true
 include = [
     { path = "LICENSE", format = ["sdist", "wheel"] },
     { path = "include/flash_engine.h", format = "sdist" },
+    { path = "src/flashner/training/tables/*.bin", format = ["sdist", "wheel"] },
 ]
 exclude = [
     { path = "src/flashner/_bundled/*.fln", format = "sdist" },
@@ -69,4 +70,3 @@ exclude = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]

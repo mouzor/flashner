@@ -1,14 +1,15 @@
 [package]
 name = "flash_engine"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+rust-version = "1.89"
 license = "Apache-2.0"
 authors = ["Amin Magerramov"]
 repository = "https://github.com/mouzor/flashner"
 readme = "../../README.md"
 keywords = ["ner", "pii", "nlp", "simd", "crf"]
 categories = ["text-processing", "science"]
-description = "Rust + x86_64 VNNI/T-MAC inference engine for FlashNER (.fln)"
+description = "Zero-dependency Rust + x86_64 VNNI/T-MAC inference engine for FlashNER v0.2.0 (.fln)"
 
 [lib]
 name = "flash_engine"

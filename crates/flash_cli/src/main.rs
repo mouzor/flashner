@@ -1,5 +1,5 @@
 //! `flashner-bench`: Zero-dependency native CLI, streaming file runner,
-//! kernel parity verifier, golden parity checker, and microbenchmark tool.
+//! kernel parity verifier, golden parity checker, and isolated CPU latency benchmark tool.
 
 use std::env;
 use std::fs::File;
@@ -13,7 +13,7 @@ use flash_engine::kernels::{
     pack_u4_tmac_lut_host, KernelKind,
 };
 use flash_engine::layers::{finalize_document_spans, DecodedSpan, InferMode};
-use flash_engine::tokenizer::{count_utf8_chars, StreamCursor, TokFeat, TokenizerScratch};
+use flash_engine::tokenizer::count_utf8_chars;
 use flash_engine::{verify_all_kernels_self_test, FlashEngine};
 
 #[cfg(windows)]
@@ -48,6 +48,48 @@ mod win_os {
     }
 }
 
+#[cfg(unix)]
+mod unix_os {
+    use core::ffi::{c_int, c_long};
+
+    pub const RUSAGE_SELF: c_int = 0;
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    pub struct TimeVal {
+        pub tv_sec: c_long,
+        #[cfg(target_vendor = "apple")]
+        pub tv_usec: i32,
+        #[cfg(not(target_vendor = "apple"))]
+        pub tv_usec: c_long,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    pub struct RUsage {
+        pub ru_utime: TimeVal,
+        pub ru_stime: TimeVal,
+        pub ru_maxrss: c_long,
+        pub ru_ixrss: c_long,
+        pub ru_idrss: c_long,
+        pub ru_isrss: c_long,
+        pub ru_minflt: c_long,
+        pub ru_majflt: c_long,
+        pub ru_nswap: c_long,
+        pub ru_inblock: c_long,
+        pub ru_oublock: c_long,
+        pub ru_msgsnd: c_long,
+        pub ru_msgrcv: c_long,
+        pub ru_nsignals: c_long,
+        pub ru_nvcsw: c_long,
+        pub ru_nivcsw: c_long,
+    }
+
+    extern "C" {
+        pub fn getrusage(who: c_int, usage: *mut RUsage) -> c_int;
+    }
+}
+
 fn pin_process_affinity_mask(mask: usize) {
     #[cfg(windows)]
     unsafe {
@@ -65,6 +107,20 @@ fn current_peak_rss_mb() -> f64 {
         let h = win_os::GetCurrentProcess();
         if win_os::GetProcessMemoryInfo(h, &mut pmc, pmc.cb) != 0 {
             return (pmc.peak_working_set_size as f64) / (1024.0 * 1024.0);
+        }
+    }
+    #[cfg(unix)]
+    unsafe {
+        let mut ru = core::mem::zeroed::<unix_os::RUsage>();
+        if unix_os::getrusage(unix_os::RUSAGE_SELF, &mut ru) == 0 && ru.ru_maxrss > 0 {
+            #[cfg(target_vendor = "apple")]
+            {
+                return (ru.ru_maxrss as f64) / (1024.0 * 1024.0);
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                return (ru.ru_maxrss as f64) / 1024.0;
+            }
         }
     }
     0.0
@@ -97,11 +153,12 @@ fn pearson_r_f64(xs: &[f64], ys: &[f64]) -> f64 {
 
 fn print_help() {
     println!(
-        "flashner-bench v0.1.0 — FlashNER Native Runner & Benchmark CLI\n\
+        "flashner-bench v0.2.0 - FlashNER Native Runner & Benchmark CLI\n\
          Usage:\n\
            flashner-bench --verify-kernels\n\
            flashner-bench --bench-kernels [--json]\n\
            flashner-bench --model <path.fln> --verify-golden <golden.json>\n\
+           flashner-bench --model <path.fln> [--threads 1] [--mode pii|ner] [--pin-core 0] [--warmup 20] [--iters 200] --bench-jsonl <docs.jsonl>\n\
            flashner-bench --model <path.fln> [--threads 4] [--mode pii|ner] [--kernel auto] [--pin-cores-0-3] [--json] --input <file.txt>\n\
            flashner-bench --model <path.fln> [--threads 4] [--mode pii|ner] --text \"...\""
     );
@@ -122,28 +179,46 @@ fn run_verify_golden(engine: &FlashEngine, golden_path: &Path) -> Result<i32, St
     let mut qat_vec = Vec::<f64>::new();
     let mut asm_vec = Vec::<f64>::new();
     let mut tok_mismatches = 0usize;
+    let max_chunk = engine.config().max_chunk_tokens;
 
-    if let Some(cases) = obj.get("cases").and_then(|v| v.as_arr()) {
-        let mut scratch = TokenizerScratch::new();
-        let mut ring = vec![TokFeat::default(); 256];
-
+    let cases_opt = obj
+        .get("cases")
+        .or_else(|| obj.get("vectors"))
+        .or_else(|| obj.get("samples"))
+        .and_then(|v| v.as_arr());
+    if let Some(cases) = cases_opt {
         for cval in cases.iter() {
             let Some(cobj) = cval.as_obj() else { continue };
             let txt = cobj.get("text").and_then(|v| v.as_str()).unwrap_or("");
             let exp_vlen = cobj
                 .get("valid_len")
+                .or_else(|| cobj.get("num_tokens"))
                 .and_then(|v| v.as_usize())
                 .unwrap_or(0);
 
-            let mut cur = StreamCursor::new(txt);
-            let got_vlen = cur.next_tokens(txt, None, &mut scratch, &mut ring[..192]);
+            let toks = engine.tokenize_all(txt);
+            let got_vlen = toks.len().min(max_chunk);
             if exp_vlen > 0 && got_vlen != exp_vlen {
                 tok_mismatches += 1;
             }
-            if let Some(exp_orthos) = cobj.get("ortho_ids").and_then(|v| v.as_arr()) {
+            let orthos_opt = cobj
+                .get("ortho_ids")
+                .or_else(|| cobj.get("ortho16"))
+                .or_else(|| cobj.get("ortho12"))
+                .and_then(|v| v.as_arr());
+            if let Some(exp_orthos) = orthos_opt {
+                let exp_is_12bit = exp_orthos
+                    .iter()
+                    .take(got_vlen)
+                    .all(|ov| ov.as_usize().unwrap_or(0) < 4096);
                 for (ti, ov) in exp_orthos.iter().enumerate().take(got_vlen) {
                     if let Some(eo) = ov.as_usize() {
-                        if ring[ti].ortho_id as usize != eo {
+                        let got_o = if exp_is_12bit {
+                            (toks[ti].ortho_id & 0x0FFF) as usize
+                        } else {
+                            toks[ti].ortho_id as usize
+                        };
+                        if got_o != eo {
                             tok_mismatches += 1;
                         }
                     }
@@ -154,7 +229,7 @@ fn run_verify_golden(engine: &FlashEngine, golden_path: &Path) -> Result<i32, St
                     if let Some(arr) = ng_row.as_arr() {
                         for (si, sv) in arr.iter().enumerate().take(12) {
                             if let Some(eng) = sv.as_usize() {
-                                if ring[ti].ngrams[si] as usize != eng {
+                                if toks[ti].ngrams[si] as usize != eng {
                                     tok_mismatches += 1;
                                 }
                             }
@@ -162,8 +237,27 @@ fn run_verify_golden(engine: &FlashEngine, golden_path: &Path) -> Result<i32, St
                     }
                 }
             }
+            if let Some(exp_sgns) = cobj.get("ng_sign12").and_then(|v| v.as_arr()) {
+                let v020_toks = engine.tokenize_all_v020(txt);
+                let v020_len = v020_toks.len().min(got_vlen);
+                for (ti, sv) in exp_sgns.iter().enumerate().take(v020_len) {
+                    if let Some(es) = sv.as_usize() {
+                        let got_s = (((v020_toks[ti].tok_flags_b0 >> 4) as usize)
+                            | ((v020_toks[ti].tok_flags_b1 as usize) << 4))
+                            & 0xFFF;
+                        if got_s != (es & 0xFFF) {
+                            tok_mismatches += 1;
+                        }
+                    }
+                }
+            }
 
-            let dbg = engine.debug_first_chunk(txt, InferMode::Pii);
+            let case_mode = cobj
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .and_then(|s| InferMode::from_str_opt(Some(s)).ok())
+                .unwrap_or(InferMode::Pii);
+            let dbg = engine.debug_first_chunk(txt, case_mode);
             if let Some(sc) = cobj.get("scout_logit").and_then(|v| v.as_f64()) {
                 qat_vec.push(sc);
                 asm_vec.push(dbg.scout_logit as f64);
@@ -188,6 +282,64 @@ fn run_verify_golden(engine: &FlashEngine, golden_path: &Path) -> Result<i32, St
                     }
                 }
             }
+            if let Some(w1_arr) = cobj.get("psi_span_width1").and_then(|v| v.as_arr()) {
+                for (ti, row_v) in w1_arr.iter().enumerate().take(dbg.psi_span_width1.len()) {
+                    if let Some(rarr) = row_v.as_arr() {
+                        for (ci_l, rv) in rarr.iter().enumerate().take(3) {
+                            if let Some(f) = rv.as_f64() {
+                                qat_vec.push(f);
+                                asm_vec.push(dbg.psi_span_width1[ti][ci_l] as f64);
+                            }
+                        }
+                    }
+                }
+            }
+            if cobj.contains_key("psi_o_ner")
+                || cobj.contains_key("psi_span_ner_width0")
+                || cobj.contains_key("psi_span_ner_width1")
+            {
+                let dbg_ner = engine.debug_first_chunk(txt, InferMode::Ner);
+                if let Some(po_arr) = cobj.get("psi_o_ner").and_then(|v| v.as_arr()) {
+                    for (ti, pv) in po_arr.iter().enumerate().take(dbg_ner.psi_o.len()) {
+                        if let Some(f) = pv.as_f64() {
+                            qat_vec.push(f);
+                            asm_vec.push(dbg_ner.psi_o[ti] as f64);
+                        }
+                    }
+                }
+                if let Some(w0_arr) = cobj.get("psi_span_ner_width0").and_then(|v| v.as_arr()) {
+                    for (ti, row_v) in w0_arr
+                        .iter()
+                        .enumerate()
+                        .take(dbg_ner.psi_span_width0.len())
+                    {
+                        if let Some(rarr) = row_v.as_arr() {
+                            for (ci_l, rv) in rarr.iter().enumerate().take(3) {
+                                if let Some(f) = rv.as_f64() {
+                                    qat_vec.push(f);
+                                    asm_vec.push(dbg_ner.psi_span_width0[ti][ci_l] as f64);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(w1_arr) = cobj.get("psi_span_ner_width1").and_then(|v| v.as_arr()) {
+                    for (ti, row_v) in w1_arr
+                        .iter()
+                        .enumerate()
+                        .take(dbg_ner.psi_span_width1.len())
+                    {
+                        if let Some(rarr) = row_v.as_arr() {
+                            for (ci_l, rv) in rarr.iter().enumerate().take(3) {
+                                if let Some(f) = rv.as_f64() {
+                                    qat_vec.push(f);
+                                    asm_vec.push(dbg_ner.psi_span_width1[ti][ci_l] as f64);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -198,17 +350,142 @@ fn run_verify_golden(engine: &FlashEngine, golden_path: &Path) -> Result<i32, St
         .map(|(a, b)| (a - b).abs())
         .fold(0.0f64, f64::max);
 
-    let passed = tok_mismatches == 0 && r >= 0.9995;
+    let passed = tok_mismatches == 0 && !qat_vec.is_empty() && r >= 0.9995;
     println!(
-        "{{\"passed\":{},\"pearson_r\":{:.8},\"max_abs_diff\":{:.8},\"num_elements\":{},\"tokenizer_mismatches\":{},\"active_kernel\":\"{}\"}}",
+        "{{\"passed\":{},\"pearson_r\":{:.8},\"max_abs_diff\":{:.8},\"num_elements\":{},\"tokenizer_mismatches\":{},\"stem_mode\":\"{}\",\"active_kernel\":\"{}\"}}",
         if passed { "true" } else { "false" },
         r,
         max_diff,
         qat_vec.len(),
         tok_mismatches,
+        engine.config().stem_mode,
         engine.active_kernel().name()
     );
     Ok(if passed { 0 } else { 1 })
+}
+
+fn percentile_sorted(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx_f = q.clamp(0.0, 1.0) * ((sorted.len() - 1) as f64);
+    let lo = idx_f.floor() as usize;
+    let hi = idx_f.ceil() as usize;
+    if lo == hi {
+        sorted[lo]
+    } else {
+        let frac = idx_f - (lo as f64);
+        sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+    }
+}
+
+fn run_bench_jsonl(
+    engine: &FlashEngine,
+    jsonl_path: &Path,
+    mode: InferMode,
+    warmup: usize,
+    iters: usize,
+) -> Result<(), String> {
+    let raw = std::fs::read_to_string(jsonl_path)
+        .map_err(|e| format!("Cannot read JSONL '{}': {e}", jsonl_path.display()))?;
+    let mut texts = Vec::<String>::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val = parse_json_bytes(trimmed.as_bytes())?;
+        if let Some(obj) = val.as_obj() {
+            if let Some(t) = obj.get("text").and_then(|v| v.as_str()) {
+                texts.push(t.to_string());
+            }
+        } else if let Some(t) = val.as_str() {
+            texts.push(t.to_string());
+        }
+    }
+    if texts.is_empty() {
+        return Err("No texts found in JSONL benchmark input".into());
+    }
+
+    let total_bytes_per_pass: usize = texts.iter().map(|s| s.len()).sum();
+    let total_chars_per_pass: usize = texts.iter().map(|s| s.chars().count()).sum();
+
+    for _ in 0..warmup {
+        for t in &texts {
+            let sp = engine.predict_text(t, 0x7, mode);
+            core::hint::black_box(&sp);
+        }
+    }
+
+    let eff_iters = iters.max(1);
+    let mut call_ms = Vec::with_capacity(eff_iters * texts.len());
+    let mut total_spans = 0usize;
+    let t_total = Instant::now();
+    for _ in 0..eff_iters {
+        for t in &texts {
+            let t0 = Instant::now();
+            let sp = engine.predict_text(t, 0x7, mode);
+            let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            total_spans += sp.len();
+            core::hint::black_box(&sp);
+            call_ms.push(dt_ms);
+        }
+    }
+    let wall_sec = t_total.elapsed().as_secs_f64();
+    call_ms.sort_by(|a, b| a.total_cmp(b));
+
+    let n_calls = call_ms.len() as f64;
+    let mean_ms = call_ms.iter().sum::<f64>() / n_calls.max(1.0);
+    let p50_ms = percentile_sorted(&call_ms, 0.50);
+    let p90_ms = percentile_sorted(&call_ms, 0.90);
+    let p95_ms = percentile_sorted(&call_ms, 0.95);
+    let p99_ms = percentile_sorted(&call_ms, 0.99);
+    let min_ms = call_ms.first().copied().unwrap_or(0.0);
+    let max_ms = call_ms.last().copied().unwrap_or(0.0);
+    let docs_per_sec = if wall_sec > 0.0 {
+        n_calls / wall_sec
+    } else {
+        0.0
+    };
+    let chars_per_sec = if wall_sec > 0.0 {
+        ((total_chars_per_pass * eff_iters) as f64) / wall_sec
+    } else {
+        0.0
+    };
+    let mib_per_sec = if wall_sec > 0.0 {
+        ((total_bytes_per_pass * eff_iters) as f64) / (1024.0 * 1024.0 * wall_sec)
+    } else {
+        0.0
+    };
+    let cfg = engine.config();
+
+    println!(
+        "{{\"status\":\"ok\",\"mode\":\"{}\",\"kernel\":\"{}\",\"threads\":{},\"stem_mode\":\"{}\",\"n_layers\":{},\"max_span\":{},\"lex_bits\":{},\"file_size_bytes\":{},\"docs\":{},\"iters\":{},\"total_calls\":{},\"mean_ms\":{:.6},\"p50_ms\":{:.6},\"p90_ms\":{:.6},\"p95_ms\":{:.6},\"p99_ms\":{:.6},\"min_ms\":{:.6},\"max_ms\":{:.6},\"docs_per_sec\":{:.2},\"chars_per_sec\":{:.1},\"mib_per_sec\":{:.3},\"total_spans\":{},\"peak_rss_mb\":{:.3}}}",
+        if mode == InferMode::Ner { "ner" } else { "pii" },
+        engine.active_kernel().name(),
+        engine.num_threads(),
+        cfg.stem_mode,
+        cfg.n_layers,
+        cfg.max_span,
+        cfg.lex_bits,
+        engine.file_size_bytes(),
+        texts.len(),
+        eff_iters,
+        call_ms.len(),
+        mean_ms,
+        p50_ms,
+        p90_ms,
+        p95_ms,
+        p99_ms,
+        min_ms,
+        max_ms,
+        docs_per_sec,
+        chars_per_sec,
+        mib_per_sec,
+        total_spans,
+        current_peak_rss_mb()
+    );
+    Ok(())
 }
 
 /// Stream a large UTF-8 text file in 2 MiB newline-aligned blocks.
@@ -429,10 +706,15 @@ fn main() {
     let mut bench_kernels = false;
     let mut emit_json = false;
     let mut pin_0_3 = false;
+    let mut pin_core: Option<usize> = None;
+    let mut affinity_mask: Option<usize> = None;
     let mut model_path: Option<PathBuf> = None;
     let mut golden_path: Option<PathBuf> = None;
+    let mut bench_jsonl_path: Option<PathBuf> = None;
     let mut input_file: Option<PathBuf> = None;
     let mut single_text: Option<String> = None;
+    let mut warmup_iters: usize = 20;
+    let mut bench_iters: usize = 100;
     let mut threads: usize = env::var("FLASH_NUM_THREADS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -449,6 +731,37 @@ fn main() {
             "--bench-kernels" => bench_kernels = true,
             "--json" => emit_json = true,
             "--pin-cores-0-3" => pin_0_3 = true,
+            "--pin-core-0" => pin_core = Some(0),
+            "--pin-core" => {
+                i += 1;
+                if i < args.len() {
+                    pin_core = args[i].parse().ok();
+                }
+            }
+            "--affinity-mask" => {
+                i += 1;
+                if i < args.len() {
+                    let s = args[i].trim();
+                    affinity_mask =
+                        if let Some(hx) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                            usize::from_str_radix(hx, 16).ok()
+                        } else {
+                            s.parse().ok()
+                        };
+                }
+            }
+            "--warmup" => {
+                i += 1;
+                if i < args.len() {
+                    warmup_iters = args[i].parse().unwrap_or(20);
+                }
+            }
+            "--iters" => {
+                i += 1;
+                if i < args.len() {
+                    bench_iters = args[i].parse().unwrap_or(100);
+                }
+            }
             "--model" | "--checkpoint" => {
                 i += 1;
                 if i < args.len() {
@@ -459,6 +772,12 @@ fn main() {
                 i += 1;
                 if i < args.len() {
                     golden_path = Some(PathBuf::from(&args[i]));
+                }
+            }
+            "--bench-jsonl" => {
+                i += 1;
+                if i < args.len() {
+                    bench_jsonl_path = Some(PathBuf::from(&args[i]));
                 }
             }
             "--input-10mb" | "--long-file" | "--input" | "--file" => {
@@ -503,7 +822,13 @@ fn main() {
         i += 1;
     }
 
-    if pin_0_3 {
+    if let Some(mask) = affinity_mask {
+        if mask != 0 {
+            pin_process_affinity_mask(mask);
+        }
+    } else if let Some(c) = pin_core {
+        pin_process_affinity_mask(1usize << c.min(63));
+    } else if pin_0_3 {
         pin_process_affinity_mask(0x0F);
     }
 
@@ -573,6 +898,14 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+
+    if let Some(bjp) = bench_jsonl_path {
+        if let Err(e) = run_bench_jsonl(&engine, &bjp, mode, warmup_iters, bench_iters) {
+            eprintln!("Benchmark JSONL error: {e}");
+            std::process::exit(1);
+        }
+        return;
     }
 
     if let Some(fp) = input_file {

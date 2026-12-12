@@ -89,7 +89,6 @@ def _semi_crf_dp_forward(
     prev_steps: list[torch.Tensor] = []
 
     e_grid = torch.arange(max_m, device=device, dtype=torch.long)
-    d_grid = torch.arange(max_span, device=device, dtype=torch.long)
     trans_b = trans.float().unsqueeze(0)
     psi_o_f = psi_o.float()
     psi_end_f = psi_end.float()
@@ -156,9 +155,6 @@ def semi_crf_log_marginals(
 
     for s in range(max_m - 1, -1, -1):
         w_lim = min(max_span, max_m - s)
-        # Future states starting at s:
-        # - O at position s transitions to beta[s+1]
-        in_o = psi_o_f[:, s] + torch.logsumexp(trans_b[:, :, num_classes] + beta_steps[s + 1][:, num_classes : num_classes + 1], dim=1) if False else None
         # Exact suffix score given starting state c at boundary s
         beta_o_next = beta_steps[s + 1][:, num_classes] + psi_o_f[:, s]  # [B]
         c_terms = []

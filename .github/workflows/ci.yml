@@ -16,8 +16,12 @@ env:
 
 jobs:
   rust-engine:
-    name: Rust Engine & CLI
-    runs-on: ubuntu-latest
+    name: Rust Engine & CLI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -30,10 +34,14 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Check formatting, lints, tests, and CLI self-test
+      - name: Check formatting and Clippy lints
+        if: matrix.os == 'ubuntu-latest'
         run: |
           cargo fmt --check
           cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust test suite and CLI kernel self-test
+        run: |
           cargo test --release --workspace
           cargo build --release -p flash_cli
           ./target/release/flashner-bench --verify-kernels
@@ -52,6 +60,8 @@ jobs:
           - os: ubuntu-latest
             python-version: "3.12"
           - os: windows-latest
+            python-version: "3.12"
+          - os: macos-latest
             python-version: "3.12"
     steps:
       - name: Checkout repository

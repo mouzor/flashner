@@ -19,7 +19,10 @@ from typing import Sequence
 from flashner import FlashNER, verify_kernels
 
 SAMPLE_TEXTS: tuple[str, ...] = (
-    "Contract signed by Elena Petrova on behalf of Meridian Systems in Berlin.",
+    "Sarah Jenkins signed the contract for Acme Systems in London.",
+    "Lettre remise à Charles d'Artagnan près de l'Opéra à Paris.",
+    "张伟在北京的清华大学工作。",
+    "التقى محمد بن سلمان في الرياض.",
     "Договор подписан Алексеем Смирновым от лица компании Вектор в Казани.",
 )
 
@@ -66,7 +69,7 @@ def parse_args() -> argparse.Namespace:
         "--text",
         type=str,
         default=None,
-        help="Single input text (defaults to built-in bilingual samples).",
+        help="Single input text (defaults to built-in multilingual samples).",
     )
     parser.add_argument(
         "--long-file",

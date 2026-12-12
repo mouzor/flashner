@@ -21,6 +21,7 @@ from flashner import (
 
 MAX_BODY_BYTES = 16 * 1024 * 1024
 JSONL_BATCH_SIZE = 256
+HTTP_SOCKET_TIMEOUT_SEC = 30.0
 
 
 def _add_model_args(parser: argparse.ArgumentParser) -> None:
@@ -28,7 +29,7 @@ def _add_model_args(parser: argparse.ArgumentParser) -> None:
         "--model",
         type=str,
         default=None,
-        help="Path to .fln file, or alias: int8 (default), int4.",
+        help="Path to .fln file, or alias: int8 / multi (default), int4 / multi-int4.",
     )
     parser.add_argument(
         "--threads",
@@ -83,11 +84,17 @@ def create_http_server(
     port: int = 8000,
     *,
     quiet: bool = False,
+    request_timeout: float = HTTP_SOCKET_TIMEOUT_SEC,
 ) -> ThreadingHTTPServer:
     """Create a multi-threaded stdlib HTTP server wrapping a loaded FlashNER engine."""
 
     class FlashRequestHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+
+        def setup(self) -> None:
+            if request_timeout > 0:
+                self.request.settimeout(request_timeout)
+            super().setup()
 
         def log_message(self, format: str, *args: Any) -> None:
             if not quiet:
@@ -260,26 +267,30 @@ def create_http_server(
 
 
 def _cmd_info(args: argparse.Namespace) -> int:
-    k_rep = verify_kernels()
     ner = load(args.model, num_threads=args.threads)
-    payload = {
+    payload: dict[str, Any] = {
         "version": __version__,
         "model_path": ner.model_path,
         "size_mib": round(ner.file_size_bytes / (1024 * 1024), 2),
         "active_kernel": ner.active_kernel,
         "threads": ner.num_threads,
         "labels": ner.labels,
-        "kernel_self_test": k_rep,
     }
+    k_rep: dict[str, Any] | None = None
+    if getattr(args, "verify_kernels", False):
+        k_rep = verify_kernels()
+        payload["kernel_self_test"] = k_rep
     if getattr(args, "json", False):
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
+        suffix = f" | kernels_ok={k_rep.get('passed')}" if k_rep is not None else ""
         print(
             f"FlashNER v{payload['version']} | model={payload['model_path']} "
             f"({payload['size_mib']:.2f} MiB) | kernel={payload['active_kernel']} | "
-            f"threads={payload['threads']} | labels={payload['labels']} | "
-            f"kernels_ok={k_rep.get('passed')}"
+            f"threads={payload['threads']} | labels={payload['labels']}{suffix}"
         )
+    if k_rep is not None and not k_rep.get("passed"):
+        return 1
     return 0
 
 
@@ -482,9 +493,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command")
 
-    p_info = sub.add_parser("info", help="Show model, kernel, and self-test status.")
+    p_info = sub.add_parser("info", help="Show model and kernel status.")
     _add_model_args(p_info)
     p_info.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_info.add_argument(
+        "--verify-kernels",
+        action="store_true",
+        help="Also run SIMD kernel self-tests.",
+    )
 
     p_pred = sub.add_parser("predict", help="Extract PER/LOC/ORG spans from text or file.")
     p_pred.add_argument("text", nargs="?", default=None, help="Inline UTF-8 input text.")
@@ -555,15 +571,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.verify_kernels:
-        report = verify_kernels()
-        print(json.dumps(report, indent=2))
-        return 0 if report.get("passed") else 1
-
-    if args.info:
-        ns = argparse.Namespace(model=None, threads=4, json=False)
-        return _cmd_info(ns)
-
     if args.command == "info":
         return _cmd_info(args)
     if args.command == "predict":
@@ -578,6 +585,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_deanonymize(args)
     if args.command == "serve":
         return _cmd_serve(args)
+
+    if args.verify_kernels:
+        report = verify_kernels()
+        print(json.dumps(report, indent=2))
+        return 0 if report.get("passed") else 1
+
+    if args.info:
+        ns = argparse.Namespace(model=None, threads=4, json=False, verify_kernels=False)
+        return _cmd_info(ns)
 
     parser.print_help()
     return 0

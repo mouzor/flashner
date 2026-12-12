@@ -24,15 +24,16 @@ import torch.nn.functional as F
 
 from flashner.training import (
     NEG_INF,
+    KatanaAuxTables,
     build_gold_segmentation_tensors,
-    scan_tokens,
+    default_katana_tables_dir,
+    scan_tokens_v020,
     semi_crf_forward_logz,
-    semi_crf_log_marginals,
 )
 
 LABELS = ("PER", "LOC", "ORG")
 LABEL_TO_ID = {lbl: idx for idx, lbl in enumerate(LABELS)}
-MAX_SPAN_W = 20
+MAX_SPAN_W = 28
 NUM_CLASSES = 3
 
 
@@ -68,7 +69,7 @@ def inject_lora(module: nn.Module, target_names: tuple[str, ...], r: int = 32, a
 
 def align_char_spans_to_tokens(
     spans: Sequence[dict[str, Any]],
-    toks: Sequence[tuple[int, int, int, tuple[int, ...], int]],
+    toks: Sequence[tuple[int, int, tuple[int, ...], int, int]],
     max_span: int = MAX_SPAN_W,
 ) -> list[tuple[int, int, int]]:
     """Align character-offset spans strictly onto pre-scanned token boundaries."""
@@ -90,7 +91,7 @@ def align_char_spans_to_tokens(
 def build_word_aligned_batch(
     tokenizer: Any,
     texts: Sequence[str],
-    toks_batch: Sequence[Sequence[tuple[int, int, int, tuple[int, ...], int]]],
+    toks_batch: Sequence[Sequence[tuple[int, int, tuple[int, ...], int, int]]],
     max_subwords: int = 512,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
     """Tokenize texts with HF fast tokenizer and map subwords back to engine word spans."""
@@ -278,8 +279,6 @@ def semi_crf_marginals_loss(
 
     log_z = semi_crf_forward_logz(psi_f, po_f, tr_f, valid_lens)
     if latent_modes is None or all(m == 0 for m in latent_modes):
-        e_span = (psi_f.transpose(1, 2) * 0.0).sum()  # unused; gather start-indexed gold
-        # Start-indexed gold mask directly
         g_start = psi_f.new_zeros((bsz, max_m, max_span, num_classes))
         for b, sp_l in enumerate(spans_batch):
             ml = int(valid_lens[b].item())
@@ -334,7 +333,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Train FlashNER Semi-CRF distillation teacher.")
     parser.add_argument("--mode", choices=("single", "dual"), default="dual")
     parser.add_argument("--model-id", type=str, default="deepvk/RuModernBERT-base")
-    parser.add_argument("--train-jsonl", type=Path, default=REPO_ROOT / "data" / "train_core.jsonl")
+    parser.add_argument("--train-jsonl", type=Path, default=REPO_ROOT / "data" / "train.jsonl")
+    parser.add_argument("--tables-dir", type=Path, default=default_katana_tables_dir())
     parser.add_argument("--init-ckpt", type=Path, default=None, help="Optional single-head checkpoint for dual init.")
     parser.add_argument("--out", type=Path, default=REPO_ROOT / "checkpoints" / "teacher_dual.pt")
     parser.add_argument("--steps", type=int, default=2400)
@@ -380,11 +380,12 @@ def main() -> int:
     sched = get_cosine_schedule_with_warmup(opt, num_warmup_steps=max(10, args.steps // 10), num_training_steps=args.steps)
 
     t0 = time.perf_counter()
+    aux = KatanaAuxTables.from_tables_dir(args.tables_dir)
     model.train()
     for step in range(1, args.steps + 1):
         batch = random.choices(records, k=args.batch_size)
         texts = [str(r["text"]) for r in batch]
-        toks_b = [scan_tokens(tx) for tx in texts]
+        toks_b = [scan_tokens_v020(tx, aux=aux) for tx in texts]
         ner_b = [align_char_spans_to_tokens(r.get("spans_ner", r.get("spans", ())), tk) for r, tk in zip(batch, toks_b)]
         pii_b = [align_char_spans_to_tokens(r.get("spans_pii", r.get("spans", ())), tk) for r, tk in zip(batch, toks_b)]
         inp, attn, wf, wl, lens = build_word_aligned_batch(tokenizer, texts, toks_b)

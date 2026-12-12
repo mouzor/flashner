@@ -1,236 +1,256 @@
+<div align="center">
+
 # FlashNER
 
-[![Preprint DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24652095.svg)](https://doi.org/10.5281/zenodo.24652095)
-[![PyPI](https://img.shields.io/pypi/v/flashner.svg)](https://pypi.org/project/flashner/)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](./LICENSE)
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](./pyproject.toml)
-[![Rust + VNNI SIMD](https://img.shields.io/badge/Engine-Rust%20%2B%20x86__64%20VNNI-orange.svg)](./crates/flash_engine)
-[![Zero ML Runtime Deps](https://img.shields.io/badge/Runtime%20Deps-0%20(Zero%20NumPy%20%2F%20ORT%20%2F%20OV)-brightgreen.svg)](./pyproject.toml)
+**Fast 24-language NER and PII redaction for CPU, written in Rust.**
 
-**FlashNER** (`FlashDelta-SemiCRF`) is a drop-in bilingual (`RU` + `EN`) Named Entity Recognition (`PER`, `LOC`, `ORG`) and regulatory 152-FZ / GDPR PII redaction engine built for **sub-millisecond CPU inference** with **zero ML runtime dependencies** (no PyTorch, NumPy, Transformers, ONNX Runtime, or OpenVINO).
+[![Version](https://img.shields.io/badge/release-v0.2.0-0969da.svg)](https://github.com/mouzor/flashner/releases)
+[![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-3776ab.svg)](https://pypi.org/project/flashner/)
+[![Runtime Deps](https://img.shields.io/badge/runtime%20deps-0-2da44e.svg)](pyproject.toml)
+[![Languages](https://img.shields.io/badge/languages-24-8250df.svg)](#models--supported-languages)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Paper](https://img.shields.io/badge/paper-10.5281%2Fzenodo.25108846-1682D4.svg)](https://doi.org/10.5281/zenodo.25108846)
 
-A single **`11.97 MiB` `.fln`** model (`10.25 MiB` `INT4` variant) runs inside `16.4 MB` native RSS at `0.17 ms` median latency (`19,785` RPS / `123 MiB/s` on 4 CPU cores), preserving `98.6%` of its `590 MB` Transformer teacher's F1 while beating `GLiNER` / `XLM-RoBERTa` by `+12–30` points on Russian out-of-domain benchmarks at `44x–1,460x` faster CPU execution.
+[**Quickstart**](#quickstart) · [**Performance**](#performance) · [**Accuracy**](#accuracy) · [**Usage**](#usage) · [**Models & Languages**](#models--supported-languages) · [**C / Rust API**](#c--c--go--rust-embedding-c99-abi) · [**How it works**](#how-it-works)
 
----
+</div>
 
-## 30-Second Quickstart (`pip install flashner`)
+FlashNER finds people, places, and organizations (`PER`, `LOC`, `ORG`) in text in 24 languages and redacts personal names, directly on ordinary server CPUs. The whole model is one `18 MB` file that is memory-mapped by a Rust extension with zero runtime dependencies: no PyTorch, ONNX Runtime, NumPy, or GPU.
 
-Prebuilt wheels bundle `flashner.fln` (`INT8`) directly inside the package — **works 100% offline right after `pip install`** (and source installs auto-download + SHA-256 verify on first `flashner.load()`).
+- **Fast:** `0.25 ms` per request on one core and `30,000+ req/s` on eight in PII mode (`0.50 ms` / `15,500 req/s` for full NER).
+- **Small:** `~20 MB` of RAM under load, versus 2–4 GB for transformer taggers.
+- **Accurate:** best 24-language macro F1 among the models we tested, including mBERT and XLM-R taggers 40–60× larger.
+
+## Quickstart
 
 ```bash
 pip install flashner
 ```
 
+Pre-built wheels bundle the default `INT8` weights, so it works offline.
+
 ```python
 import flashner
 
-# 1. One-liner extraction, redaction, and reversible LLM anonymization
-print(flashner.redact("Клиент Иван Сергеевич Петров (ООО «Вектор», г. Казань). Привет, Алексей!"))
-# -> "Клиент [PER] ([ORG], г. [LOC]). Привет, Алексей!"
+nlp = flashner.load(num_threads=4)
 
-# 2. Reversible anonymization for Cloud LLM gateways ("tag" placeholders + recursive dict/list restoration)
-safe_prompt, mapping = flashner.anonymize(
-    "Спроси у Елены Петровой статус по Сбербанку в Москве. Елена Петрова ждёт ответ.",
-    mode="ner",
-)
-# safe_prompt -> "Спроси у [PER_1] статус по [ORG_1] в [LOC_1]. [PER_1] ждёт ответ."
-# mapping     -> {"[PER_1]": "Елены Петровой", "[ORG_1]": "Сбербанку", "[LOC_1]": "Москве"}
+# Extract typed entities (PER, LOC, ORG)
+text = "Sarah Jenkins signed the contract for Acme Systems in London."
+for ent in nlp.extract(text, mode="ner"):
+    print(ent.text, ent.label, round(ent.score, 2))
+# Sarah Jenkins PER 1.0 | Acme Systems ORG 0.99 | London LOC 0.9
 
-llm_reply = "Передали запрос [PER_1] в [ORG_1]."
-restored = flashner.deanonymize(llm_reply, mapping)
+# Redact personal names in logs or user messages (default mode="pii")
+clean = nlp.redact("Contact Sarah Jenkins at Acme Systems in London.", mode="pii")
+# "Contact [PER] at Acme Systems in London."
 
-# Works recursively on nested dict/list LLM tool-call payloads before DB/table writes:
-real_args = flashner.deanonymize({"client": "[PER_1]", "city": "[LOC_1]", "amount": 50000}, mapping)
-
-# 3. Dedicated thread-safe engine instance (explicit "int8", "int4", or path/to/model.fln)
-with flashner.load("int8", num_threads=4) as ner:
-    entities = ner.extract(
-        "Договор подписал Кузнецов А. В. от имени ООО «Вектор» в Казани.",
-        labels=("PER", "LOC", "ORG"),
-        mode="pii",   # "pii" (default): strict FIO/PII; "ner": all general NER mentions
-    )
-    for ent in entities:
-        print(ent.label, repr(ent.text), (ent.start, ent.end), round(ent.score, 3))
-
-    # Batch and streaming long documents (>10 MiB prose)
-    batch_results = ner.extract_texts(["Alice works at Acme in Berlin.", "Иван Петров, Москва"], mode="ner")
-    long_entities = ner.extract(open("contract.txt", encoding="utf-8").read(), mode="pii", long_text=True)
+# Reversible prompt anonymization for LLM gateways
+masked, mapping = flashner.anonymize("Contract for Sarah Jenkins at Acme Systems in London.", mode="ner")
+# masked -> "Contract for [PER_1] at [ORG_1] in [LOC_1]."
+restored = flashner.deanonymize({"signatory": "[PER_1]", "company": "[ORG_1]", "city": "[LOC_1]"}, mapping)
+# {'signatory': 'Sarah Jenkins', 'company': 'Acme Systems', 'city': 'London'}
 ```
 
----
+## Performance
 
-## CLI, Streaming Logs (`JSONL`), and HTTP Microservice
+8 P-cores of an `Intel Core Ultra 9 285K` (AVX-VNNI), ~180-byte requests and a 10 MiB multilingual prose stream. Reproduce with `python eval/benchmark.py`.
 
-Installing the package exposes the zero-dependency `flashner` CLI:
+| System | Model size | Peak RAM (8t) | Latency (1t p50) | Throughput (8t) | 10 MiB stream (8t) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **FlashNER `INT8` (`mode="pii"`)** | `17.9 MiB` | `20.7 MB` | **`0.25 ms`** | **`30,500 req/s`** | **`205.6 MiB/s`** |
+| **FlashNER `INT8` (`mode="ner"`)** | `17.9 MiB` | `20.7 MB` | `0.50 ms` | `15,580 req/s` | `2.3 MiB/s` |
+| **FlashNER `INT4` (`mode="pii"`)** | `15.7 MiB` | **`18.4 MB`** | `0.89 ms` | `7,510 req/s` | `146.3 MiB/s` |
+| `spaCy xx_ent_wiki_sm` | `38.6 MiB` | `9,229 MB` | `1.18 ms` | `9,620 req/s` | `1.7 MiB/s` |
+| `WikiNEuRal mBERT` (`ORT INT8`) | `169.8 MiB` | `1,970 MB` | `17.30 ms` | `382 req/s` | `0.04 MiB/s` |
+| `GLiNER-multi-v2.1` (`ORT INT8`) | `414.3 MiB` | `3,969 MB` | `52.95 ms` | `103 req/s` | `0.02 MiB/s` |
 
-```bash
-# Check active SIMD kernel (avx512vnni / avx2vnni / avx2 / scalar_ref) and run self-tests
-flashner info --json
-flashner --verify-kernels
+Run through the same ONNX Runtime `INT8` session as the baselines, the FlashNER model is still 8.4× faster than GLiNER-multi-v2.1, so the speedup is not only the Rust engine.
 
-# Extract entities from text, file, or stdin
-flashner predict "Договор подписал Кузнецов А. В. от имени ООО «Вектор» в г. Казань." --json
-flashner predict --input contract.txt --long --mode pii --json
+## Accuracy
 
-# Scrub PII from text files or stdin streams
-cat access.log | flashner redact --mode pii --mask "[REDACTED_{label}]" > clean.log
+Exact span F1 on held-out test sets. OntoNotes is English; FactRuEval, Collection3, Hivetrace, and RedMadRobot are Russian.
 
-# Stream-process JSONL telemetry / LLM prompt logs in 256-row SIMD batches
-cat prompts.jsonl | flashner jsonl --field prompt --redact --mode pii > safe_prompts.jsonl
+| Model | 24-lang macro | MultiNERD-10 | UNER-11 | OntoNotes 5.0 | FactRuEval / Collection3 | Hivetrace PII | RedMadRobot PII |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **FlashNER `v0.2.0` (`INT8`)** | **`0.652`** | `0.840` | `0.581` | `0.713` | `0.877` / `0.869` | **`0.971`** | **`0.879`** |
+| **FlashNER `v0.2.0` (`INT4`)** | `0.650` | `0.840` | `0.579` | `0.716` | **`0.880`** / **`0.873`** | `0.967` | **`0.879`** |
+| `WikiNEuRal` (`mBERT`, `679 MB`) | `0.632` | **`0.877`** | **`0.669`** | **`0.757`** | `0.720` / `0.747` | `0.878` | `0.527` |
+| `XLM-R-HRL` (`1.1 GB`) | `0.564` | `0.739` | `0.633` | `0.719` | `0.730` / `0.689` | `0.833` | `0.569` |
+| `GLiNER-multi-v2.1` (`1.1 GB`) | `0.490` | `0.662` | `0.393` | `0.471` | `0.685` / `0.689` | `0.432` | `0.396` |
+| `GLiNER2-PII` (`1.2 GB`) | - | - | - | - | - | `0.959` | `0.756` |
 
-# Start a multi-threaded HTTP microservice (zero FastAPI/uvicorn dependencies)
-flashner serve --host 0.0.0.0 --port 8000
+*FlashNER `v0.2.0` also reaches `0.926` (`INT8`) / `0.928` (`INT4`) on MultiNERD EN, `0.919` on MultiNERD RU, and `0.698` on UNER `en_ewt`. On Hivetrace it flags 1 of 1,582 clean prompts (`0.06%`), against `0.76%` for GLiNER2-PII.*
+
+## Usage
+
+### Modes: `pii` vs. `ner`
+
+Both modes share the same memory-mapped model, so switching costs nothing:
+
+- **`mode="pii"`** *(default)*: for log scrubbing, request gateways, and redacting personal names. An early-exit filter skips entity-free windows in `~9 µs`, so clean traffic is almost free.
+- **`mode="ner"`**: runs every layer on every window for full `PER`, `LOC`, and `ORG` extraction on arbitrary prose.
+
+Filter entity types or customize the replacement with a string, a format template, or a callable:
+
+```python
+nlp.redact("Meet Marcus Vance in Zurich.", labels=("PER",), mask="***")
+# "Meet *** in Zurich."
+nlp.redact("Meet Marcus Vance in Zurich.", mask=lambda e: f"<{e.label}:{len(e.text)}>")
+# "Meet <PER:12> in Zurich."
 ```
 
-HTTP endpoints exposed by `flashner serve`:
+### Multi-script batches and large files
 
-```bash
-curl -s http://127.0.0.1:8000/health
-curl -s http://127.0.0.1:8000/predict -H "Content-Type: application/json" \
-  -d '{"text": "Elena Petrova signed in Berlin.", "mode": "ner"}'
-curl -s http://127.0.0.1:8000/anonymize -H "Content-Type: application/json" \
-  -d '{"text": "Иван Петров переехал в Казань.", "mode": "pii"}'
-curl -s http://127.0.0.1:8000/deanonymize -H "Content-Type: application/json" \
-  -d '{"text": "Привет, [PER_1] из [LOC_1]!", "mapping": {"[PER_1]": "Иван Петров", "[LOC_1]": "Казань"}}'
+`extract_texts()` and `redact_texts()` process multilingual batches in parallel across a dedicated Rust worker pool. For multi-megabyte files or byte streams, `predict_stream()` yields deduplicated `Entity` spans with exact global character offsets in constant memory:
+
+```python
+from pathlib import Path
+import flashner
+
+nlp = flashner.load("int8", num_threads=8)
+
+samples = [
+    "Marcus Vance joined Meridian Robotics in San Francisco.",
+    "Lettre remise à Charles d'Artagnan près de l'Opéra à Paris.",
+    "张伟在北京的清华大学工作。",
+    "التقى محمد بن سلمان في الرياض.",
+    "Договор подписан с Коваленко Натальей Петровной в Москве.",
+]
+for entities in nlp.extract_texts(samples, mode="ner"):
+    print([(e.text, e.label) for e in entities])
+# [('Marcus Vance', 'PER'), ('Meridian Robotics', 'ORG'), ('San Francisco', 'LOC')]
+# [("Charles d'Artagnan", 'PER'), ('Opéra', 'LOC'), ('Paris', 'LOC')]
+# [('张伟', 'PER'), ('北京', 'LOC'), ('清华大学', 'ORG')]
+# [('محمد بن سلمان', 'PER'), ('الرياض', 'LOC')]
+# [('Коваленко Натальей Петровной', 'PER'), ('Москве', 'LOC')]
+
+for ent in nlp.predict_stream(Path("events.log"), mode="pii"):
+    print(ent.start, ent.end, ent.label, ent.text)
 ```
 
-### Docker Microservice
+### Reversible LLM prompt anonymization
 
-```bash
-docker build -t flashner:latest .
-docker run -d --name flashner -p 8000:8000 flashner:latest
+`anonymize()` assigns co-indexed placeholders (`[PER_1]`, `[ORG_1]`, `[LOC_1]`), so repeated mentions of the same entity get the same placeholder. `deanonymize()` restores strings, lists, and nested JSON tool-call arguments:
+
+```python
+prompt = "Compare Alice Chen (Acme Corp) and Alice Chen's team in Zurich."
+safe_prompt, mapping = flashner.anonymize(prompt, mode="ner")
+# safe_prompt -> "Compare [PER_1] ([ORG_1]) and [PER_1]'s team in [LOC_1]."
+
+llm_tool_args = {"candidate": "[PER_1]", "city": "[LOC_1]", "notes": ["Approved for [ORG_1]"]}
+restored = flashner.deanonymize(llm_tool_args, mapping)
 ```
 
----
-
-## Building from Source (Wheels, Native CLI, and C ABI)
-
-Requires Rust (`cargo >= 1.80`) and Python `>= 3.10` (`maturin`).
+### CLI, HTTP server, and Docker
 
 ```bash
-# Build a self-contained abi3 wheel with bundled flashner.fln inside dist/
-pip install maturin
-python scripts/build_wheel.py --variant int8
+flashner info
+flashner predict --mode ner "Contract signed by Sarah Jenkins at Acme Systems in London."
+cat access.log | flashner redact --mode pii --mask "[REDACTED_{label}]" > access.clean.log
+cat events.jsonl | flashner jsonl --field message --redact --mode pii > events.redacted.jsonl
+```
 
-# Or install editable for local development
-maturin develop --manifest-path crates/flash_engine/Cargo.toml --features python --release
+Built-in multi-threaded HTTP server (`GET /health`, `POST /predict`, `/redact`, `/anonymize`, `/deanonymize`):
 
-# Build the native CLI (target/release/flashner-bench) and C shared library
+```bash
+flashner serve --model int8 --threads 8 --host 127.0.0.1 --port 8000
+```
+
+Or as a container:
+
+```bash
+docker build -t flashner:0.2.0 .
+docker run --rm -p 8000:8000 flashner:0.2.0
+```
+
+### C / C++ / Go / Rust embedding (C99 ABI)
+
+Build `flash_engine.dll` / `libflash_engine.so` / `libflash_engine.dylib` and the `flashner-bench` CLI from source. There are no third-party Cargo dependencies (`cargo tree -p flash_engine -p flash_cli` lists none):
+
+```bash
 cargo build --release -p flash_cli -p flash_engine
+./target/release/flashner-bench --model models/flashner.fln --mode pii --text "Alice met Bob in Paris."
 ```
 
-### C / C++ / Go / FFI ABI ([`include/flash_engine.h`](./include/flash_engine.h))
+Embed into C, C++, Go (`cgo`), or Zig via [`include/flash_engine.h`](include/flash_engine.h):
 
 ```c
 #include "flash_engine.h"
 
-FlashEngineHandle* engine = flash_engine_open("models/flashner.fln", 4);
-FlashSpanC spans[256];
-const char* text = "Elena Petrova signed the contract in Berlin.";
+FlashEngineHandle* eng = flash_engine_open("models/flashner.fln", 4);
+FlashSpanC spans[64];
 int64_t n = flash_engine_predict(
-    engine,
-    (const uint8_t*)text,
-    strlen(text),
-    0x7,              /* bitmask: bit 0=PER, bit 1=LOC, bit 2=ORG */
-    FLASH_MODE_NER,   /* FLASH_MODE_PII (0) or FLASH_MODE_NER (1) */
-    spans,
-    256
+    eng, (const uint8_t*)utf8_buf, utf8_len,
+    0x7u,            /* label mask: PER | LOC | ORG */
+    FLASH_MODE_PII, spans, 64
 );
-flash_engine_free(engine);
+flash_engine_free(eng);
 ```
 
----
+## Models & Supported Languages
 
-## Architecture Highlights
+Both variants load through `flashner.load()`. `pip install flashner` includes `int8`; `int4` is downloaded and SHA-256-verified on first use, or can be bundled into a custom wheel with `python scripts/build_wheel.py --variant int4`.
 
-- **Outlier-Free `BlockCayley + Signed-FWHT` Quantization**: Orthogonal residual folding combined with a Rademacher-signed 256-point Fast Walsh–Hadamard butterfly suppresses activation kurtosis (`26.38 -> 2.90`) for exact `u8 * i8 -> i32` VNNI and `INT4 T-MAC LUT4` inference (`Pearson r = 0.999998` vs. PyTorch QAT).
-- **`Bi-Gated-DeltaNet` + `Windowed-RoPE` Hybrid Backbone**: Combines local `±12`-token Rotary Position Attention with a spectral-contractive bidirectional Householder-Delta associative memory (`32 x 32` per-head state fitting in 16 YMM registers).
-- **Zero-Collision `PtrHash` + `H-Net` Morphological Stem**: `81,920`-word minimal perfect hash (`0.00%` intra-vocabulary collisions + 32-bit verification fingerprint) blended dynamically with character n-grams and 12-bit orthography.
-- **Dual-Mode Exact Semi-Markov CRF (`mode="pii"` vs. `mode="ner"`)**: Shares one 6-layer backbone pass across two decoupled CRF heads—regulatory PII redaction (`mode="pii"`, default) and full academic NER (`mode="ner"`).
+| Alias | Disk size | Peak RAM (8t) | When to use | SHA-256 |
+| :--- | ---: | ---: | :--- | :--- |
+| `flashner.load("int8")` / `"multi"` *(default)* | `17.9 MiB` | `20.7 MB` | Standard server CPUs. 4.1–4.7× faster than `INT4` on AVX-VNNI. | `31976a7d7180a301320deeb700d6c731501206548befc647f903cc555125dae7` |
+| `flashner.load("int4")` / `"multi-int4"` | `15.7 MiB` | `18.4 MB` | Tight container images, or cache-starved vCPUs where the `2.6 MiB` dense set fits in L2. | `763980698c0e1146b1e3a7568e1b6b59bad9bf49ed5d462976c4cd610afab92a` |
 
----
+**24 languages, 9 script families:**
+- **Latin:** English (`en`), German (`de`), French (`fr`), Spanish (`es`), Italian (`it`), Dutch (`nl`), Polish (`pl`), Portuguese (`pt`), Czech (`cs`), Indonesian (`id`), Turkish (`tr`), Uzbek (`uz`), Vietnamese (`vi`)
+- **Cyrillic:** Russian (`ru`), Ukrainian (`uk`), Kazakh (`kk`)
+- **CJK & Korean:** Chinese Simplified & Traditional (`zh`), Japanese (`ja`), Korean (`ko`)
+- **RTL:** Arabic (`ar`), Persian (`fa`), Hebrew (`he`)
+- **Indic & Tai:** Hindi (`hi`), Thai (`th`)
 
-## Benchmark Summary (`Intel Core Ultra 9 285K`, `models/flashner.fln`)
+## How it works
 
-Measured in isolated processes with zero external ML/NumPy runtime imports.
+FlashNER `v0.2.0` runs on the **Katana** architecture:
 
-| Metric | Value | Notes |
-| :--- | ---: | :--- |
-| **Model Footprint (`.fln`)** | **`11.97 MiB`** (`10.25 MiB` `INT4`) | Single 64B-aligned `mmap` file (`193` tensors, `int8_vnni`) |
-| **Peak RSS (Native CLI 4c / Python 4c / Python 24c)** | **`16.36 MB`** / `66.26 MB` / `79.78 MB` | `0` external ML/NumPy modules loaded |
-| **Kernel & QAT Parity** | `0` `i32` errors / `r = 0.999998` | Across `scalar_ref`, `avx2`, `avx2vnni`, `tmac_lut4` |
-| **`hivetrace/pii-bench` (`1,810` docs, `mode="pii"`)** | **`0.9688` Exact / `0.9777` Overlap** | `P = 0.9864`, `R = 0.9518`, `0.06%` neg-doc FP |
-| **`redmadrobot-rnd/pii_benchmark` (`2,841` docs, `mode="pii"`)** | **`0.8870` Exact / `0.9212` Overlap** | `P = 0.8946`, `R = 0.8795`, `0.95%` neg-doc FP |
-| **`redmadrobot-rnd/pii_benchmark` (`2,841` docs, `mode="ner"`)** | **`0.8139` Exact / `0.8485` Overlap** | Full merged FIO evaluation |
-| **`Babelscape/multinerd-ru` (`8,338` docs, `mode="ner"`)** | **`0.9506` Macro Exact** (`0.9623` Ov) | `PER = 0.9759`, `LOC = 0.9693`, `ORG = 0.9065` |
-| **`Babelscape/multinerd-en` (`16,454` docs, `mode="ner"`)** | **`0.9557` Macro Exact** (`0.9637` Ov) | `PER = 0.9734`, `LOC = 0.9744`, `ORG = 0.9193` |
-| **`RCC-MSU/collection3` *(unseen RU news, `1,922` docs)*** | **`0.8333` (`INT4`) / `0.8295` (`INT8`)** | `0.9002` Ov; `PER = 0.9285`, `LOC = 0.8865` vs `GLiNER v2.1` `0.6903` |
-| **`FactRuEval-2016` *(unseen RU media, `2,582` docs)*** | **`0.8513` (`INT8`) / `0.8492` (`INT4`)** | `0.8968` Ov; `PER = 0.9171`, `LOC = 0.9117` vs `GLiNER v2.1` `0.6886` |
-| **4-Core Throughput (`~180 B` / `~1 KB` / `10.06 MiB`)** | **`19,785` / `3,627` RPS / `0.0816 s`** | `123.18 MiB/s` Python (`121.38 MiB/s` native CLI), `p50 = 0.170 ms` |
-| **24-Core Throughput (`~180 B` / `~1 KB` / `10.06 MiB`)** | **`82,508` / `16,659` RPS / `0.0315 s`** | `319.31 MiB/s` per `10.06 MiB` prose stream |
+- **No tokenizer.** A single-pass segmenter splits raw UTF-8 text, and fixed Unicode mappings share character features across related scripts (features learned on Hindi carry over to Bengali, which was never seen in training).
+- **Hot/cold split.** Large lookup tables (stems, character n-grams) are memory-mapped and read a few rows per token. Only `4.90 MiB` of dense weights (`2.62 MiB` in `INT4`) run on every window, so they stay in the L3 cache and the CPU never waits on RAM.
+- **Morphology-aware lexicon.** Words are split into a stem and an affix, so different case forms of the same name share one stem instead of taking separate slots.
+- **Outlier-free quantization.** A fixed sign pattern applied before Hadamard rotations keeps ReLU activations free of outliers, so `INT4` weights work without retraining and stay within about half an F1 point of `INT8`.
+- **Span decoder.** Eight layers of local attention and bidirectional gated delta memory, decoded by a semi-Markov CRF that also scores agreement between neighboring words.
 
----
+Details and ablations are in the [technical report](https://doi.org/10.5281/zenodo.25108846).
 
-## Verification & Training Reproduction
+## Development & Testing
 
 ```bash
-# Rust tests, clippy, and formatting
-cargo test --release
+cargo test --release --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-
-# Python unit, engine parity, and distribution tests
-pytest -v
-
-# Full blind quality, kernel parity, memory, and throughput benchmark
-python eval/benchmark.py --model models/flashner.fln --output logs/benchmark.json
+python -m pytest -v
+python eval/benchmark.py --model models/flashner.fln --golden models/golden_vectors.json
 ```
 
----
+PyTorch training, MDL lexicon construction, and `.fln` quantization/export live in `src/flashner/training/` (`pip install "flashner[train,dev]"`).
 
-## Repository Structure
+## Citation
 
-```text
-flashner/
-├── Cargo.toml                  # Rust workspace manifest
-├── pyproject.toml              # Python packaging (maturin abi3-py310, CLI script, zero deps)
-├── Dockerfile                  # Multi-stage standalone HTTP microservice image
-├── LICENSE                     # Apache License 2.0
-├── README.md
-├── .github/workflows/          # CI tests + multi-OS abi3 wheel / Native SDK / PyPI release
-├── crates/
-│   ├── flash_engine/           # Rust + x86_64 VNNI / T-MAC LUT4 engine & PyO3 abi3 bindings
-│   └── flash_cli/              # Native `flashner-bench` runner & microbenchmark CLI
-├── include/
-│   └── flash_engine.h          # C ABI header
-├── src/flashner/
-│   ├── __init__.py             # High-level Python SDK (`load`, `extract`, `redact`, `anonymize`)
-│   ├── _hub.py                 # Offline-first model resolver & SHA-256 verified downloader
-│   ├── cli.py                  # `flashner` CLI & zero-dependency HTTP server (`flashner serve`)
-│   ├── _flash_engine.pyi       # PEP 561 type stubs
-│   └── training/               # PyTorch training, Cayley+FWHT algebra, Semi-CRF, .fln exporter
-├── models/
-│   ├── flashner.fln            # INT8 VNNI model (11.97 MiB)
-│   ├── flashner_int4.fln       # INT4 T-MAC LUT4 model (10.25 MiB)
-│   └── golden_vectors.json     # Cross-runtime numerical parity vectors
-├── scripts/                    # Wheel builder (`build_wheel.py`), data prep, training & export (`prepare_data`, `train_teacher`, `train`, `export`)
-├── eval/                       # Blind evaluation & isolated throughput harness (`benchmark.py`)
-├── examples/                   # Quickstart inference CLI (`quickstart.py`)
-└── tests/                      # Engine, distribution, and training test suites
-```
-
----
-
-## License & Citation
-
-FlashNER is released under the [Apache License 2.0](./LICENSE).
+If you use FlashNER `v0.2.0`, please cite the Katana report. The original bilingual `v0.1.0` model is described in the FlashNER paper.
 
 ```bibtex
-@misc{magerramov2026flashner,
-  title     = {FlashNER: Outlier-Free Bidirectional Delta Memory for Structured Named Entity Recognition},
-  author    = {Magerramov, Amin},
-  year      = {2026},
-  publisher = {Zenodo},
-  doi       = {10.5281/zenodo.24652095},
-  url       = {https://doi.org/10.5281/zenodo.24652095}
+@techreport{magerramov2026katana,
+  title   = {Katana: {Bent--Hadamard} Quantization and Algebraic Morphology
+             for Cache-Resident Multilingual {NER}},
+  author  = {Magerramov, Amin},
+  year    = {2026},
+  note    = {FlashNER v0.2.0 Technical Report},
+  doi     = {10.5281/zenodo.25108846},
+  url     = {https://doi.org/10.5281/zenodo.25108846}
+}
+
+@article{magerramov2026flashner,
+  title   = {FlashNER: Sub-Millisecond Bilingual Named Entity Recognition on {CPU}
+             via Hardware-Co-Designed Gated Delta Networks},
+  author  = {Magerramov, Amin},
+  year    = {2026},
+  doi     = {10.5281/zenodo.24652095},
+  url     = {https://doi.org/10.5281/zenodo.24652095}
 }
 ```
+
+## License
+
+Released under the [Apache License 2.0](LICENSE).

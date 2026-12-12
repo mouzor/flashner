@@ -1,7 +1,7 @@
 //! Single-file `.fln` 64-byte aligned zero-copy mmap reader & config loader.
 //!
 //! Layout:
-//! - Magic `b"FLNR\x01\x00\x00\x00"` (legacy magic `[0x47, 0x4c, 0x4e, 0x54, 2, 0, 0, 0]` also accepted)
+//! - Magic `b"FLNR\x01\x00\x00\x00"`
 //! - 64B header `<IIIIQQQQQ` (with fallback auto-detection for `<IQQIQI`)
 //! - 80B tensor directory entries `<40sII4IQQ` (`name[40]`, `dtype`, `ndim`, `shape[4]`, `offset`, `byte_len`)
 //! - 64-byte aligned payloads mapped zero-copy directly from OS page cache.
@@ -13,7 +13,6 @@ use crate::json_lite::{parse_json_bytes, JsonVal};
 use crate::mmap::ReadOnlyMmap;
 
 pub const FLN_MAGIC: [u8; 8] = *b"FLNR\x01\x00\x00\x00";
-const LEGACY_MAGIC: [u8; 8] = [0x47, 0x4c, 0x4e, 0x54, 2, 0, 0, 0];
 
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -67,6 +66,8 @@ pub struct EngineConfig {
     pub d_delta_v: usize,
     pub layer_kernels: Vec<usize>,
     pub layer_dilations: Vec<usize>,
+    pub stem_mode: String,
+    pub lex_bits: usize,
     pub v_lex: usize,
     pub mphf_buckets: usize,
     pub mphf_slots: usize,
@@ -86,6 +87,16 @@ pub struct EngineConfig {
     pub gate_threshold: f32,
     pub ner_gate_threshold: f32,
     pub quant_mode: String,
+    // v0.2.0 core feature flags (default false for full v0.1.0 / multi compatibility)
+    pub bent_presign: bool,
+    pub delta_fwht128: bool,
+    pub delta_pre_write_read: bool,
+    pub delta_per_head_rms: bool,
+    pub width_folded: bool,
+    pub use_affix_rotor: bool,
+    pub num_affixes: usize,
+    pub hnet_v2_extra: usize,
+    pub crf_mode: String,
 }
 
 impl Default for EngineConfig {
@@ -104,6 +115,8 @@ impl Default for EngineConfig {
             d_delta_v: 32,
             layer_kernels: vec![3, 3, 5, 3, 5, 3],
             layer_dilations: vec![1, 1, 1, 2, 1, 1],
+            stem_mode: "v1".to_string(),
+            lex_bits: 8,
             v_lex: 81920,
             mphf_buckets: 16384,
             mphf_slots: 86016,
@@ -123,6 +136,15 @@ impl Default for EngineConfig {
             gate_threshold: -4.5,
             ner_gate_threshold: -4.5,
             quant_mode: "int8_vnni".to_string(),
+            bent_presign: false,
+            delta_fwht128: false,
+            delta_pre_write_read: false,
+            delta_per_head_rms: false,
+            width_folded: false,
+            use_affix_rotor: false,
+            num_affixes: 512,
+            hnet_v2_extra: 5,
+            crf_mode: String::new(),
         }
     }
 }
@@ -168,6 +190,16 @@ impl EngineConfig {
         }
         if let Some(arr) = meta.get("layer_dilations").and_then(|x| x.as_arr()) {
             cfg.layer_dilations = arr.iter().filter_map(|x| x.as_usize()).collect();
+        }
+        if let Some(s) = meta.get("stem_mode").and_then(|x| x.as_str()) {
+            cfg.stem_mode = s.to_string();
+        } else if meta.contains_key("u2_stem_version") {
+            cfg.stem_mode = "u2".to_string();
+        }
+        if let Some(v) = meta.get("lex_bits").and_then(|x| x.as_usize()) {
+            cfg.lex_bits = v;
+        } else if meta.get("lex_quant").and_then(|x| x.as_str()) == Some("u4_zp8") {
+            cfg.lex_bits = 4;
         }
         if let Some(v) = meta.get("v_lex").and_then(|x| x.as_usize()) {
             cfg.v_lex = v;
@@ -238,8 +270,48 @@ impl EngineConfig {
         if let Some(s) = meta.get("quant_mode").and_then(|x| x.as_str()) {
             cfg.quant_mode = s.to_string();
         }
+        if let Some(b) = meta.get("bent_presign").and_then(json_flag) {
+            cfg.bent_presign = b;
+        }
+        if let Some(b) = meta.get("delta_fwht128").and_then(json_flag) {
+            cfg.delta_fwht128 = b;
+        }
+        if let Some(b) = meta
+            .get("delta_pre_write_read")
+            .or_else(|| meta.get("pre_write_delta"))
+            .and_then(json_flag)
+        {
+            cfg.delta_pre_write_read = b;
+        }
+        if let Some(b) = meta
+            .get("delta_per_head_rms")
+            .or_else(|| meta.get("per_head_delta_rms"))
+            .and_then(json_flag)
+        {
+            cfg.delta_per_head_rms = b;
+        }
+        if let Some(b) = meta.get("width_folded").and_then(json_flag) {
+            cfg.width_folded = b;
+        }
+        if let Some(b) = meta.get("use_affix_rotor").and_then(json_flag) {
+            cfg.use_affix_rotor = b;
+        }
+        if let Some(v) = meta.get("num_affixes").and_then(|x| x.as_usize()) {
+            cfg.num_affixes = v;
+        }
+        if let Some(v) = meta.get("hnet_v2_extra").and_then(|x| x.as_usize()) {
+            cfg.hnet_v2_extra = v;
+        }
+        if let Some(s) = meta.get("crf_mode").and_then(|x| x.as_str()) {
+            cfg.crf_mode = s.to_string();
+        }
         cfg
     }
+}
+
+/// Accept JSON `true/false` or numeric `0/1` feature flags.
+fn json_flag(v: &JsonVal) -> Option<bool> {
+    v.as_bool().or_else(|| v.as_f64().map(|x| x != 0.0))
 }
 
 #[inline(always)]
@@ -302,7 +374,7 @@ impl FlnFile {
                 bytes.len()
             ));
         }
-        if bytes[0..8] != FLN_MAGIC && bytes[0..8] != LEGACY_MAGIC {
+        if bytes[0..8] != FLN_MAGIC {
             return Err("Invalid .fln magic header (expected FLNR\\x01\\x00\\x00\\x00)".into());
         }
 
@@ -498,6 +570,15 @@ impl FlnFile {
             return Err(format!("Misaligned I32 byte_len for '{name}'"));
         }
         Ok(unsafe { core::slice::from_raw_parts(sl.as_ptr() as *const i32, sl.len() / 4) })
+    }
+
+    #[inline(always)]
+    pub fn slice_u64(&self, name: &str) -> Result<&[u64], String> {
+        let (_, sl) = self.raw_bytes(name)?;
+        if sl.len() % 8 != 0 {
+            return Err(format!("Misaligned U64 byte_len for '{name}'"));
+        }
+        Ok(unsafe { core::slice::from_raw_parts(sl.as_ptr() as *const u64, sl.len() / 8) })
     }
 
     #[inline(always)]

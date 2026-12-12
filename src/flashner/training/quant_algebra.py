@@ -1,34 +1,48 @@
-"""Orthogonal rotations, FWHT, QAT fake quantization, and VNNI/T-MAC weight packing."""
+"""Orthogonal FWHT rotations, QAT fake quantization, and VNNI/T-MAC weight packing."""
 
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-_HADAMARD_CACHE: dict[tuple[int, str], torch.Tensor] = {}
+_HADAMARD_CACHE: dict[tuple[int, str, torch.dtype], torch.Tensor] = {}
+
+
+def clear_hadamard_cache() -> None:
+    """Release all cached Hadamard matrices across CPU and GPU devices."""
+    _HADAMARD_CACHE.clear()
 
 
 def hadamard_matrix(n: int, device: torch.device | None = None, dtype: torch.dtype = torch.float32) -> torch.Tensor:
-    """Return orthonormal n x n Sylvester Hadamard matrix (n must be a power of two)."""
+    """Return cached orthonormal n x n Sylvester Hadamard matrix (n must be a power of two)."""
     if n <= 0 or (n & (n - 1)) != 0:
         raise ValueError(f"Hadamard size must be power of two, got {n}")
-    key = (n, "cpu")
+    dev = torch.device("cpu") if device is None else torch.device(device)
+    key = (n, str(dev), dtype)
     mat = _HADAMARD_CACHE.get(key)
-    if mat is None:
+    if mat is not None:
+        return mat
+
+    base_key = (n, "cpu", torch.float32)
+    base = _HADAMARD_CACHE.get(base_key)
+    if base is None:
         h = torch.ones((1, 1), dtype=torch.float32)
         cur = 1
         while cur < n:
             h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
             cur *= 2
-        mat = h / math.sqrt(float(n))
-        _HADAMARD_CACHE[key] = mat
-    out = mat.to(dtype=dtype)
-    if device is not None:
-        out = out.to(device=device)
+        base = (h / math.sqrt(float(n))).contiguous()
+        _HADAMARD_CACHE[base_key] = base
+
+    if key == base_key:
+        return base
+    out = base.to(device=dev, dtype=dtype).contiguous()
+    _HADAMARD_CACHE[key] = out
     return out
 
 
@@ -48,11 +62,13 @@ def fwht_blocks(x: torch.Tensor, block_size: int) -> torch.Tensor:
     return out.reshape(orig_shape)
 
 
-def fwht_blocks_numpy(x: np.ndarray, block_size: int) -> np.ndarray:
-    """NumPy orthonormal FWHT over last dimension using iterative butterfly stages."""
-    arr = np.asarray(x, dtype=np.float32).copy()
+def _fwht_blocks_np(x: np.ndarray, block_size: int, dtype: Any) -> np.ndarray:
+    """Iterative NumPy orthonormal FWHT over last dimension in the requested floating dtype."""
+    arr = np.asarray(x, dtype=dtype).copy()
     if block_size <= 1:
         return arr
+    if (block_size & (block_size - 1)) != 0:
+        raise ValueError(f"FWHT block_size must be power of two, got {block_size}")
     in_dim = arr.shape[-1]
     if in_dim % block_size != 0:
         raise ValueError(f"Last dim {in_dim} must be divisible by block_size {block_size}")
@@ -66,34 +82,18 @@ def fwht_blocks_numpy(x: np.ndarray, block_size: int) -> np.ndarray:
         blk_view[:, :, 0, :] = a + b
         blk_view[:, :, 1, :] = a - b
         h <<= 1
-    blk *= 1.0 / math.sqrt(float(block_size))
+    blk *= dtype(1.0 / math.sqrt(float(block_size)))
     return blk.reshape(orig_shape)
 
 
-class BlockCayleyOrthogonal(nn.Module):
-    """Block-diagonal Cayley orthogonal rotation Q(A) = (I - A)(I + A)^(-1) over K x K blocks."""
+def fwht_blocks_numpy(x: np.ndarray, block_size: int) -> np.ndarray:
+    """NumPy float32 orthonormal FWHT over last dimension using iterative butterfly stages."""
+    return _fwht_blocks_np(x, block_size, np.float32)
 
-    def __init__(self, dim: int, block_size: int = 32) -> None:
-        super().__init__()
-        if dim % block_size != 0:
-            raise ValueError(f"dim={dim} must be divisible by block_size={block_size}")
-        self.dim = dim
-        self.block_size = block_size
-        self.num_blocks = dim // block_size
-        self.skew_raw = nn.Parameter(torch.zeros(self.num_blocks, block_size, block_size))
 
-    def matrix(self) -> torch.Tensor:
-        """Compute full [dim, dim] orthonormal block-diagonal matrix."""
-        a = self.skew_raw.float()
-        a_skew = 0.5 * (a - a.transpose(-1, -2))
-        eye = torch.eye(self.block_size, device=a.device, dtype=torch.float32).unsqueeze(0)
-        q_blocks = torch.linalg.solve(eye + a_skew, eye - a_skew)
-        return torch.block_diag(*[q_blocks[i] for i in range(self.num_blocks)])
-
-    def forward(self, x: torch.Tensor, transpose: bool = False) -> torch.Tensor:
-        """Apply Q or Q^T along the last dimension of x."""
-        q = self.matrix().to(device=x.device, dtype=x.dtype)
-        return F.linear(x, q.T if transpose else q)
+def fwht_blocks_f64(x: np.ndarray, block_size: int) -> np.ndarray:
+    """NumPy float64 orthonormal FWHT over last dimension for high-precision weight export."""
+    return _fwht_blocks_np(x, block_size, np.float64)
 
 
 def fake_quant_act_u8_zp128(x: torch.Tensor, act_scale: torch.Tensor | None = None) -> torch.Tensor:
@@ -124,6 +124,52 @@ def fake_quant_weight_int4(w: torch.Tensor) -> torch.Tensor:
     q = torch.clamp(torch.round(w_f / sw), -8.0, 7.0)
     w_q = q * sw
     return (w_f + (w_q - w_f).detach()).to(dtype=w.dtype)
+
+
+def fake_quant_emb_u8_zp128(x: torch.Tensor) -> torch.Tensor:
+    """STE row-wise unsigned-8 (zp=128, f16 row scale) embedding fake quantization matching `.fln`."""
+    x_f = x.float()
+    sc = (x_f.abs().amax(dim=-1, keepdim=True) / 127.0).to(torch.float16).float()
+    nonzero = sc > 0.0
+    sc_safe = torch.where(nonzero, sc, torch.ones_like(sc))
+    q = torch.clamp(torch.round(x_f / sc_safe) + 128.0, 0.0, 255.0)
+    x_q = torch.where(nonzero, (q - 128.0) * sc, torch.zeros_like(x_f))
+    return (x_f + (x_q - x_f).detach()).to(dtype=x.dtype)
+
+
+def fake_quant_emb_u4_zp8(x: torch.Tensor) -> torch.Tensor:
+    """STE row-wise unsigned-4 (zp=8, q in [1..15], f16 row scale) lexical embedding fake quantization."""
+    x_f = x.float()
+    sc = (x_f.abs().amax(dim=-1, keepdim=True) / 7.0).to(torch.float16).float()
+    nonzero = sc > 0.0
+    sc_safe = torch.where(nonzero, sc, torch.ones_like(sc))
+    q = torch.clamp(torch.round(x_f / sc_safe) + 8.0, 1.0, 15.0)
+    x_q = torch.where(nonzero, (q - 8.0) * sc, torch.zeros_like(x_f))
+    return (x_f + (x_q - x_f).detach()).to(dtype=x.dtype)
+
+
+def quantize_emb_u4_zp8(w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Quantize [V, D] fp32 matrix (even D) to packed uint4 nibbles [V, D//2] (zp=8) + float16 row scales."""
+    w_f = np.asarray(w, dtype=np.float32)
+    sc = (np.max(np.abs(w_f), axis=-1) / 7.0).astype(np.float16)
+    sc_safe = np.where(sc.astype(np.float32) > 0.0, sc.astype(np.float32), 1.0)[:, None]
+    q = np.clip(np.rint(w_f / sc_safe) + 8.0, 1.0, 15.0).astype(np.uint8)
+    q[sc.astype(np.float32) == 0.0] = 8
+    lo = q[:, 0::2] & 0x0F
+    hi = (q[:, 1::2] & 0x0F) << 4
+    return (lo | hi).astype(np.uint8), sc
+
+
+def dequantize_emb_u4_zp8(packed: np.ndarray, sc: np.ndarray) -> np.ndarray:
+    """Dequantize packed [V, D//2] uint4 + float16 row scales back to float32 [V, D]."""
+    v, hd = packed.shape
+    out = np.empty((v, hd * 2), dtype=np.float32)
+    lo = (packed & 0x0F).astype(np.float32) - 8.0
+    hi = ((packed >> 4) & 0x0F).astype(np.float32) - 8.0
+    sc_f = sc.astype(np.float32)[:, None]
+    out[:, 0::2] = lo * sc_f
+    out[:, 1::2] = hi * sc_f
+    return out
 
 
 class HadamardQuantLinear(nn.Module):
@@ -217,6 +263,18 @@ def pack_u4_tmac_lut(w_i4: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     hi = u_blk[:, :, 16:]
     packed = ((lo & 0x0F) | ((hi & 0x0F) << 4)).astype(np.uint8).copy()
     return packed, bias_corr
+
+
+def unpack_u4_tmac_lut(packed: np.ndarray | memoryview | bytes, n: int, k: int) -> np.ndarray:
+    """Unpack [N_pad32/32, K_pad4, 16] uint8 nibbles back into signed int8 [N, K] in [-8..7]."""
+    n_pad32 = (n + 31) & ~31
+    k_pad4 = (k + 3) & ~3
+    pk = np.frombuffer(packed, dtype=np.uint8).reshape(n_pad32 // 32, k_pad4, 16)
+    lo = (pk & 0x0F).astype(np.int8) - 8
+    hi = ((pk >> 4) & 0x0F).astype(np.int8) - 8
+    u_blk = np.concatenate([lo, hi], axis=2)
+    w_pad = u_blk.transpose(0, 2, 1).reshape(n_pad32, k_pad4)
+    return w_pad[:n, :k].copy()
 
 
 def simulate_vpdpbusd_linear(

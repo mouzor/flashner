@@ -13,13 +13,13 @@ import urllib.request
 MODEL_SPECS: dict[str, dict[str, object]] = {
     "int8": {
         "filename": "flashner.fln",
-        "size": 12552064,
-        "sha256": "80657cba43c3f7454a8a9a4fbf86d76a275b4d33f4209678064622597e96be59",
+        "size_bytes": 18802240,
+        "sha256": "31976a7d7180a301320deeb700d6c731501206548befc647f903cc555125dae7",
     },
     "int4": {
         "filename": "flashner_int4.fln",
-        "size": 10749824,
-        "sha256": "99b29d8ef32b6ff1124f814470f04793e121453a987a93a38a0ce478b6346989",
+        "size_bytes": 16410176,
+        "sha256": "763980698c0e1146b1e3a7568e1b6b59bad9bf49ed5d462976c4cd610afab92a",
     },
 }
 
@@ -63,7 +63,7 @@ def _download_with_sha256(url: str, dest: Path, expected_sha256: str) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "flashner-python/0.1.0"},
+        headers={"User-Agent": "flashner-python/0.2.0"},
     )
     fd, tmp_name = tempfile.mkstemp(prefix=".flashner_", suffix=".part", dir=str(dest.parent))
     tmp_path = Path(tmp_name)
@@ -98,7 +98,7 @@ def resolve_model_path(
     cache_dir: str | Path | None = None,
     download: bool = True,
 ) -> Path:
-    """Resolve a local path, variant alias ('default'/'int8'/'int4'), or cached download."""
+    """Resolve a local path, variant alias ('default'/'int8'/'multi'/'int4'/'multi-int4'), or cached download."""
     if model is None:
         env_path = os.environ.get("FLASHNER_MODEL_PATH", "").strip()
         if env_path:
@@ -117,9 +117,9 @@ def resolve_model_path(
     else:
         raw = str(model).strip()
         low = raw.lower()
-        if low in ("", "default", "int8"):
+        if low in ("", "default", "int8", "multi", "multi-int8", "flashner-multi", "flashner-multi-int8"):
             variant = "int8"
-        elif low == "int4":
+        elif low in ("int4", "multi-int4", "flashner-multi-int4"):
             variant = "int4"
         else:
             p = Path(raw).expanduser()
@@ -129,7 +129,7 @@ def resolve_model_path(
 
     spec = MODEL_SPECS[variant]
     filename = str(spec["filename"])
-    expected_size = int(spec["size"])
+    expected_size = int(spec["size_bytes"])
     expected_sha256 = str(spec["sha256"])
     resolved_cache = default_cache_dir(cache_dir)
 

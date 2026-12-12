@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -79,12 +80,24 @@ def main() -> int:
             "build",
             "--manifest-path",
             str(REPO_ROOT / "crates" / "flash_engine" / "Cargo.toml"),
+            "--features",
+            "python",
             "--release",
             "--out",
             str(out_dir),
         ]
+        env = os.environ.copy()
+        home_dir = str(Path.home())
+        remap_parts = [f"--remap-path-prefix={home_dir}=/build"]
+        if sys.platform == "win32":
+            remap_parts.append("-C link-arg=/PDBALTPATH:%_PDB%")
+        remap_flags = " ".join(remap_parts)
+        existing_rf = env.get("RUSTFLAGS", "").strip()
+        if remap_parts[0] not in existing_rf:
+            env["RUSTFLAGS"] = f"{existing_rf} {remap_flags}".strip()
+
         print(f"[build_wheel] Running: {' '.join(cmd)}")
-        subprocess.run(cmd, cwd=str(REPO_ROOT), check=True)
+        subprocess.run(cmd, cwd=str(REPO_ROOT), env=env, check=True)
 
         after = set(out_dir.glob("*.whl"))
         new_wheels = sorted(after - before, key=lambda p: p.stat().st_mtime, reverse=True)

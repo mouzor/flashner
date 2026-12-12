@@ -235,7 +235,13 @@ impl PyFlashEngine {
                 .into_iter()
                 .map(|arr| vec![arr[0], arr[1], arr[2]])
                 .collect();
+            let w1: Vec<Vec<f32>> = d
+                .psi_span_width1
+                .into_iter()
+                .map(|arr| vec![arr[0], arr[1], arr[2]])
+                .collect();
             dict.set_item("psi_span_width0", w0)?;
+            dict.set_item("psi_span_width1", w1)?;
             out.append(dict)?;
         }
         Ok(out)

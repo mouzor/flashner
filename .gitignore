@@ -30,6 +30,7 @@ models/*.pt
 *.safetensors
 *.onnx
 *.bin
+!src/flashner/training/tables/*.bin
 *.xml
 checkpoints/
 data/

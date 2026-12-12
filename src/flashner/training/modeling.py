@@ -10,7 +10,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .config import FlashConfig
-from .quant_algebra import BlockCayleyOrthogonal, HadamardQuantLinear
+from .quant_algebra import HadamardQuantLinear, fake_quant_emb_u4_zp8
 
 
 def unit_rms(x: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
@@ -87,6 +87,8 @@ class DecomposedOrtho12Stem(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return (stem_out [B, M, d_model], scout_in [B, M, d_scout])."""
         e_lex = self.lex_emb(lex_slots.clamp(min=0, max=self.cfg.mphf_slots - 1))
+        if self.cfg.lex_bits == 4 and self.cfg.quant_mode != "fp32":
+            e_lex = fake_quant_emb_u4_zp8(e_lex)
         inv = in_vocab.to(dtype=e_lex.dtype).unsqueeze(-1)
         e_lex = e_lex * inv
         if self.training and lex_dropout > 0.0:
@@ -275,7 +277,6 @@ class BiGatedDeltaNet(nn.Module):
         q_hat = q * torch.rsqrt(q.float().pow(2).sum(dim=-1, keepdim=True) + 1e-12).to(dtype=q.dtype)
         k_hat = k * torch.rsqrt(k.float().pow(2).sum(dim=-1, keepdim=True) + 1e-12).to(dtype=k.dtype)
 
-        g = gates.view(bsz, seq_len, self.n_heads, 4).transpose(1, 2)
         # Note layout [alpha_fwd (4), beta_fwd (4), alpha_bwd (4), beta_bwd (4)] across total gates [16]
         gates_t = gates.transpose(1, 2)  # [B, 16, M]
         a_fwd = torch.sigmoid(gates_t[:, 0:4, :].clamp(-30.0, 30.0))
@@ -337,10 +338,9 @@ class FlashDeltaSemiCRF(nn.Module):
 
         self.scout = EmbeddedMicroScout(d_in=cfg.d_scout, quant_mode=cfg.quant_mode)
         self.layers = nn.ModuleList([FlashBackboneLayer(cfg, i) for i in range(cfg.n_layers)])
-        self.cayley = BlockCayleyOrthogonal(cfg.d_model, block_size=cfg.cayley_block_size)
 
-        # Factorized CRF projection outputs 355 logical channels, padded to 368 for VNNI 16-col alignment
-        crf_out_padded = 368
+        # Factorized CRF projection padded to 16-col VNNI alignment (368 at W=20, 384 at W=28, 400 at W=32)
+        crf_out_padded = cfg.crf_out_padded
         self.crf_proj = HadamardQuantLinear(cfg.d_model, crf_out_padded, bias=True, fwht_block_size=256, quant_mode=cfg.quant_mode)
         self.width_emb = nn.Parameter(torch.zeros(cfg.max_span, cfg.num_labels, cfg.d_span))
         self.crf_trans = nn.Parameter(torch.zeros(cfg.num_labels + 1, cfg.num_labels + 1))
@@ -399,14 +399,18 @@ class FlashDeltaSemiCRF(nn.Module):
         c_dim = self.cfg.num_labels
         w_dim = self.cfg.max_span
         ds = self.cfg.d_span
-        hp = proj_layer(h_rms)  # [B, M, 368]
+        hp = proj_layer(h_rms)  # [B, M, crf_out_padded]
+
+        uw_off = 2 * c_dim + 1
+        qs_off = uw_off + w_dim * c_dim
+        ke_off = qs_off + c_dim * ds
 
         u_start = hp[:, :, 0:c_dim]
         u_end = hp[:, :, c_dim : 2 * c_dim]
         psi_o = hp[:, :, 2 * c_dim]
-        u_width = hp[:, :, 7 : 7 + w_dim * c_dim].view(bsz, seq_len, w_dim, c_dim)
-        qs = hp[:, :, 67 : 67 + c_dim * ds].view(bsz, seq_len, c_dim, ds)
-        ke = hp[:, :, 211 : 211 + c_dim * ds].view(bsz, seq_len, c_dim, ds)
+        u_width = hp[:, :, uw_off : uw_off + w_dim * c_dim].view(bsz, seq_len, w_dim, c_dim)
+        qs = hp[:, :, qs_off : qs_off + c_dim * ds].view(bsz, seq_len, c_dim, ds)
+        ke = hp[:, :, ke_off : ke_off + c_dim * ds].view(bsz, seq_len, c_dim, ds)
 
         scale_ds = 1.0 / math.sqrt(float(ds))
         psi_span = hp.new_zeros((bsz, seq_len, w_dim, c_dim))

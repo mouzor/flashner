@@ -1,11 +1,13 @@
-//! `flash_engine`: Rust + x86_64 VNNI / T-MAC LUT inference engine for FlashNER.
+//! `flash_engine`: Rust + x86_64 VNNI / T-MAC LUT inference engine for FlashNER v0.2.0.
 //!
-//! Zero external ML or array dependencies. Single-file 64-byte aligned `.fln` mmap
-//! with a <= 512 KB per-thread workspace.
+//! Zero external crates (`[dependencies]` is 100% empty). Single-file 64-byte aligned `.fln` mmap
+//! with a <= 512 KB per-thread workspace, dual `v1` / `u2` (`S3_universal_grapheme` + 4-Axiom
+//! `U2-Stem v2`) stem support, `u8`/`u4` lexical embeddings, and dynamic `W <= 32` (`6L`/`8L`).
 
 pub mod ffi;
 pub mod fln;
 pub mod json_lite;
+pub mod katana_root;
 pub mod kernels;
 pub mod layers;
 pub mod mmap;
@@ -13,6 +15,8 @@ pub mod pool;
 #[cfg(feature = "python")]
 pub mod py_api;
 pub mod tokenizer;
+pub mod u2_stem;
+pub mod u2_unicode_tables;
 pub mod unicode_tables;
 
 use std::path::Path;
@@ -25,11 +29,42 @@ use crate::kernels::{
     pack_i8_vnni_tile_host, pack_u4_tmac_lut_host, KernelKind,
 };
 use crate::layers::{
-    finalize_document_spans, forward_chunk_ragged, stream_infer_slice, DebugChunkPotentials,
-    DecodedSpan, InferMode, ModelWeights, MAX_CHUNK_M,
+    finalize_document_spans, forward_chunk_ragged, stream_infer_slice, ChunkSpans,
+    DebugChunkPotentials, DecodedSpan, InferMode, ModelWeights, MAX_CHUNK_M,
 };
 use crate::pool::EnginePool;
 use crate::tokenizer::{split_long_text_ranges, StreamCursor};
+
+/// Per-token diagnostic record returned by `FlashEngine::tokenize_all` and C ABI `flash_engine_tokenize`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TokenDebugInfo {
+    pub char_start: u32,
+    pub char_end: u32,
+    pub h64: u64,
+    pub lex_slot: u32,
+    pub ortho_id: u16,
+    pub in_vocab: u8,
+    pub _pad: u8,
+    pub ngrams: [u16; 12],
+}
+
+/// Full v0.2.0 per-token diagnostic record (64 bytes, C ABI `flash_engine_tokenize_v020`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TokenV020DebugInfo {
+    pub char_start: u32,
+    pub char_end: u32,
+    pub stem_m61: u64,
+    pub lex_slot: u32,
+    pub ortho_id: u16,
+    pub tok_flags_b0: u8,
+    pub tok_flags_b1: u8,
+    pub ngrams: [u16; 12],
+    pub _reserved: [u8; 16],
+}
+
+const _: () = assert!(core::mem::size_of::<TokenV020DebugInfo>() == 64);
 
 /// Self-contained `.fln` engine owning both the OS `mmap` and zero-copy `ModelWeights`.
 pub struct FlashEngine {
@@ -286,14 +321,115 @@ impl FlashEngine {
                 &mut local_cands,
             );
             if !local_cands.is_empty() {
-                let mut g = merged.lock().unwrap();
+                let mut g = merged.lock().unwrap_or_else(|e| e.into_inner());
                 g.extend_from_slice(&local_cands);
             }
         });
 
-        let mut cands = merged.into_inner().unwrap();
+        let mut cands = merged.into_inner().unwrap_or_else(|e| e.into_inner());
         finalize_document_spans(&mut cands);
         cands
+    }
+
+    /// Tokenize an entire UTF-8 string using this engine's active `stem_mode` (`"v1"`, `"u2"`, or `"katana_v020"`).
+    pub fn tokenize_all(&self, text: &str) -> Vec<TokenDebugInfo> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        if self.weights.katana_root.is_some() {
+            let v020 = self.tokenize_all_v020(text);
+            return v020
+                .into_iter()
+                .map(|t| TokenDebugInfo {
+                    char_start: t.char_start,
+                    char_end: t.char_end,
+                    h64: t.stem_m61,
+                    lex_slot: t.lex_slot,
+                    ortho_id: t.ortho_id,
+                    in_vocab: t.tok_flags_b0 & 1,
+                    _pad: t.tok_flags_b1,
+                    ngrams: t.ngrams,
+                })
+                .collect();
+        }
+        let mut out_all = Vec::new();
+        let mut h64_buf = [0u64; MAX_CHUNK_M];
+        self.pool.with_single_ws(|ws| {
+            let mut cursor = StreamCursor::new(text);
+            loop {
+                let n = cursor.next_tokens_mode(
+                    text,
+                    Some(&self.weights.mphf),
+                    self.weights.u2_aux.as_ref(),
+                    self.weights.ngram_modulo,
+                    &mut ws.tok_scratch,
+                    &mut ws.tok_ring[..MAX_CHUNK_M],
+                    Some(&mut h64_buf[..MAX_CHUNK_M]),
+                );
+                if n == 0 {
+                    break;
+                }
+                out_all.reserve(n);
+                for (tf, &h64) in ws.tok_ring[..n].iter().zip(h64_buf[..n].iter()) {
+                    out_all.push(TokenDebugInfo {
+                        char_start: tf.char_start,
+                        char_end: tf.char_end,
+                        h64,
+                        lex_slot: tf.lex_slot,
+                        ortho_id: tf.ortho_id,
+                        in_vocab: tf.in_vocab,
+                        _pad: tf._pad,
+                        ngrams: tf.ngrams,
+                    });
+                }
+            }
+        });
+        out_all
+    }
+
+    /// Tokenize an entire UTF-8 string in `katana_v020` mode.
+    pub fn tokenize_all_v020(&self, text: &str) -> Vec<TokenV020DebugInfo> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let Some(aux) = self.weights.u2_aux.as_ref() else {
+            return Vec::new();
+        };
+        let mut out_all = Vec::new();
+        let mut stem_m61_buf = [0u64; MAX_CHUNK_M];
+        self.pool.with_single_ws(|ws| {
+            let mut cursor = StreamCursor::from_slice_mode(text, 0, text.len(), 0, true);
+            loop {
+                let n = cursor.next_tokens_v020(
+                    text,
+                    self.weights.katana_root.as_ref(),
+                    aux,
+                    self.weights.ngram_modulo,
+                    &mut ws.tok_scratch,
+                    &mut ws.tok_ring[..MAX_CHUNK_M],
+                    None,
+                    Some(&mut stem_m61_buf[..MAX_CHUNK_M]),
+                );
+                if n == 0 {
+                    break;
+                }
+                out_all.reserve(n);
+                for (tf, &stem_m61) in ws.tok_ring[..n].iter().zip(stem_m61_buf[..n].iter()) {
+                    out_all.push(TokenV020DebugInfo {
+                        char_start: tf.char_start,
+                        char_end: tf.char_end,
+                        stem_m61,
+                        lex_slot: tf.lex_slot,
+                        ortho_id: tf.ortho_id,
+                        tok_flags_b0: tf.in_vocab,
+                        tok_flags_b1: tf._pad,
+                        ngrams: tf.ngrams,
+                        _reserved: [0u8; 16],
+                    });
+                }
+            }
+        });
+        out_all
     }
 
     /// Compute exact raw chunk potentials (`scout_logit`, `psi_o`, `psi_span_width0`, `spans`)
@@ -306,16 +442,51 @@ impl FlashEngine {
             scout_logit: -10.0,
             psi_o: Vec::new(),
             psi_span_width0: Vec::new(),
+            psi_span_width1: Vec::new(),
             spans: Vec::new(),
         };
-        let mut spans = Vec::new();
+        let mut spans = ChunkSpans::new();
+        if self.weights.katana_root.is_some() {
+            if let Some(aux) = self.weights.u2_aux.as_ref() {
+                self.pool.with_single_ws(|ws| {
+                    let mut cursor = StreamCursor::from_slice_mode(text, 0, text.len(), 0, true);
+                    let wlen = cursor.next_tokens_v020(
+                        text,
+                        self.weights.katana_root.as_ref(),
+                        aux,
+                        self.weights.ngram_modulo,
+                        &mut ws.tok_scratch,
+                        &mut ws.tok_ring[..max_w],
+                        None,
+                        None,
+                    );
+                    if wlen > 0 {
+                        forward_chunk_ragged(
+                            &self.weights,
+                            ws,
+                            wlen,
+                            0x7,
+                            kernel,
+                            mode,
+                            true,
+                            &mut spans,
+                            Some(&mut dbg),
+                        );
+                    }
+                });
+            }
+            return dbg;
+        }
         self.pool.with_single_ws(|ws| {
             let mut cursor = StreamCursor::new(text);
-            let wlen = cursor.next_tokens(
+            let wlen = cursor.next_tokens_mode(
                 text,
                 Some(&self.weights.mphf),
+                self.weights.u2_aux.as_ref(),
+                self.weights.ngram_modulo,
                 &mut ws.tok_scratch,
                 &mut ws.tok_ring[..max_w],
+                None,
             );
             if wlen > 0 {
                 forward_chunk_ragged(
@@ -357,6 +528,7 @@ pub fn verify_all_kernels_self_test() -> KernelSelfTestReport {
         (37, 256, 512),
         (43, 512, 256),
         (48, 256, 368),
+        (48, 256, 384),
         (67, 193, 73),
     ];
 
@@ -457,5 +629,156 @@ pub fn verify_all_kernels_self_test() -> KernelSelfTestReport {
         i32_errors: total_errors,
         tested_shapes: shapes.len(),
         tested_backends: backends,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layers::ThreadWorkspace;
+    use crate::tokenizer::{TokFeat, TokenizerScratch};
+    use crate::u2_stem::{u2_hash_and_ngrams12, U2AuxView, U2Scratch};
+
+    const U2_NGRAM_MODULO: u32 = 65_535;
+
+    fn read_u16_le(path: &str) -> Vec<u16> {
+        std::fs::read(path)
+            .unwrap()
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect()
+    }
+
+    struct TestU2Tables {
+        cjk_lo: Vec<u16>,
+        cjk_hi: Vec<u8>,
+        exta_start: Vec<u16>,
+        exta_rad: Vec<u8>,
+        nfd_cp: Vec<u16>,
+        nfd_base: Vec<u16>,
+        nfd_mark: Vec<u8>,
+    }
+
+    fn load_test_u2_tables() -> TestU2Tables {
+        let base = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../src/flashner/training/tables"
+        );
+        TestU2Tables {
+            cjk_lo: read_u16_le(&format!("{base}/u2_cjk_lo.bin")),
+            cjk_hi: std::fs::read(format!("{base}/u2_cjk_hi.bin")).unwrap(),
+            exta_start: read_u16_le(&format!("{base}/u2_exta_start.bin")),
+            exta_rad: std::fs::read(format!("{base}/u2_exta_rad.bin")).unwrap(),
+            nfd_cp: read_u16_le(&format!("{base}/u2_nfd_cp.bin")),
+            nfd_base: read_u16_le(&format!("{base}/u2_nfd_base.bin")),
+            nfd_mark: std::fs::read(format!("{base}/u2_nfd_mark.bin")).unwrap(),
+        }
+    }
+
+    #[test]
+    fn test_kernels_and_workspace_budget() {
+        assert!(core::mem::size_of::<ThreadWorkspace>() <= 512 * 1024);
+        let rep = verify_all_kernels_self_test();
+        assert_eq!(rep.i32_errors, 0);
+    }
+
+    #[test]
+    fn test_u2_canon_invariance_and_s3_fast_slow_parity() {
+        let tbl = load_test_u2_tables();
+        let aux = U2AuxView {
+            cjk_lo: &tbl.cjk_lo,
+            cjk_hi: &tbl.cjk_hi,
+            exta_start: &tbl.exta_start,
+            exta_rad: &tbl.exta_rad,
+            nfd_cp: &tbl.nfd_cp,
+            nfd_base: &tbl.nfd_base,
+            nfd_mark: &tbl.nfd_mark,
+        };
+        let mut sc = U2Scratch::new();
+
+        // Axiom 2: Vietnamese Nguyễn NFC vs canonical NFD vs swapped-mark NFD
+        let vn_nfc = "Nguy\u{1EC5}n";
+        let vn_nfd1 = "Nguye\u{0302}\u{0303}n";
+        let vn_nfd2 = "Nguye\u{0303}\u{0302}n";
+        let (_, ng_nfc) = u2_hash_and_ngrams12(vn_nfc, &aux, U2_NGRAM_MODULO, &mut sc);
+        let (_, ng_nfd1) = u2_hash_and_ngrams12(vn_nfd1, &aux, U2_NGRAM_MODULO, &mut sc);
+        let (_, ng_nfd2) = u2_hash_and_ngrams12(vn_nfd2, &aux, U2_NGRAM_MODULO, &mut sc);
+        assert_eq!(ng_nfc, ng_nfd1);
+        assert_eq!(ng_nfc, ng_nfd2);
+
+        // Hangul syllable NFC vs NFD Jamo
+        let ko_nfc = "김";
+        let ko_nfd = "\u{1100}\u{1175}\u{11B7}";
+        let (_, ng_ko1) = u2_hash_and_ngrams12(ko_nfc, &aux, U2_NGRAM_MODULO, &mut sc);
+        let (_, ng_ko2) = u2_hash_and_ngrams12(ko_nfd, &aux, U2_NGRAM_MODULO, &mut sc);
+        assert_eq!(ng_ko1, ng_ko2);
+
+        // S3 Romance Ll'Lu split vs O'Brien / м'ясо preservation vs Belgrade's split + CJK + Cyrillic
+        let sample = "l'Espagne d'Israël O'Brien Belgrade's м'ясо Йошкар-Ола 北京市 👨‍👩‍👧‍👦";
+        let mut tok_sc = TokenizerScratch::new();
+        let mut out = [TokFeat::default(); 64];
+        let mut h64s = [0u64; 64];
+        let mut cur = StreamCursor::new(sample);
+        let n = cur.next_tokens_mode(
+            sample,
+            None,
+            Some(&aux),
+            U2_NGRAM_MODULO,
+            &mut tok_sc,
+            &mut out,
+            Some(&mut h64s),
+        );
+        let chars: Vec<char> = sample.chars().collect();
+        let pieces: Vec<String> = out[..n]
+            .iter()
+            .map(|t| {
+                chars[t.char_start as usize..t.char_end as usize]
+                    .iter()
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            pieces,
+            vec![
+                "l",
+                "'",
+                "Espagne",
+                "d",
+                "'",
+                "Israël",
+                "O'Brien",
+                "Belgrade",
+                "'",
+                "s",
+                "м'ясо",
+                "Йошкар-Ола",
+                "北",
+                "京",
+                "市",
+                "👨",
+                "👩",
+                "👧",
+                "👦",
+            ]
+        );
+
+        // Verify Fast Path B matches u2_hash_and_ngrams12 exactly on Russian 'й' ("Йошкар" / "майский")
+        let mut cur_ru = StreamCursor::new("майский Иван");
+        let n_ru = cur_ru.next_tokens_mode(
+            "майский Иван",
+            None,
+            Some(&aux),
+            U2_NGRAM_MODULO,
+            &mut tok_sc,
+            &mut out,
+            Some(&mut h64s),
+        );
+        assert_eq!(n_ru, 2);
+        let (exp_h0, exp_ng0) = u2_hash_and_ngrams12("майский", &aux, U2_NGRAM_MODULO, &mut sc);
+        let (exp_h1, exp_ng1) = u2_hash_and_ngrams12("Иван", &aux, U2_NGRAM_MODULO, &mut sc);
+        assert_eq!(h64s[0], exp_h0);
+        assert_eq!(out[0].ngrams, exp_ng0);
+        assert_eq!(h64s[1], exp_h1);
+        assert_eq!(out[1].ngrams, exp_ng1);
     }
 }

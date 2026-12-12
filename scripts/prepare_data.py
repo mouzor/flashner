@@ -1,17 +1,14 @@
 #!/usr/bin/env python3
-"""Prepare FlashNER training and validation corpora, PtrHash lexicon, and cached tensors."""
+"""Prepare FlashNER v0.2.0 (Katana) MDL root-affix lexicon, PtrHash tables, and packed chunk datasets."""
 
 from __future__ import annotations
 
 import argparse
-import ast
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 import hashlib
 import json
-import os
 from pathlib import Path
-import random
 import re
 import sys
 import time
@@ -22,37 +19,31 @@ if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
 import numpy as np
-import torch
 
 from flashner.training import (
     NUM_NGRAMS,
-    FlashConfig,
-    PtrHashTable,
-    hash_key64_utf8,
-    hash_token_features,
-    lowercase_context_free,
-    scan_tokens,
+    FlashV020Config,
+    KatanaAuxTables,
+    KatanaRootLexicon,
+    build_cuckoo_affix_lut,
+    build_inner_chain_table_u32,
+    default_katana_tables_dir,
+    discover_script_paradigms_mdl,
+    encode_document_tokens_v020,
+    factor_vocabulary_into_stems,
+    sample_random_m61_base,
+    scan_tokens_v020,
 )
+from flashner.training import katana_lexicon as kv
+from flashner.training.mdl_stemmer import has_forbidden_unseen_char, pure_morph_script
 
 LABELS = ("PER", "LOC", "ORG")
 LABEL_TO_ID = {lbl: idx for idx, lbl in enumerate(LABELS)}
-BIO_STANDARD = {0: "O", 1: "B-PER", 2: "I-PER", 3: "B-ORG", 4: "I-ORG", 5: "B-LOC", 6: "I-LOC"}
-
-PII_GIVEN_TAGS = frozenset({"GIVENNAME", "GIVENNAME1", "GIVENNAME2", "FIRSTNAME", "MIDDLENAME"})
-PII_SUR_TAGS = frozenset({"SURNAME", "LASTNAME", "LASTNAME1", "LASTNAME2", "LASTNAME3"})
-PII_PER_TAGS = PII_GIVEN_TAGS | PII_SUR_TAGS
-PII_LOC_TAGS = frozenset({"CITY", "COUNTRY", "STATE", "STREET"})
+INFLECTIONAL_SCRIPTS = (1, 2, 6, 7)  # Cyrillic, Latin, Arabic/Hebrew, Indic
 
 _ALPHA_WORD_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
 _NO_SPACE_BEFORE = frozenset(".,;:!?)]}»”’%")
 _NO_SPACE_AFTER = frozenset("([{«“„")
-_CYR_TO_LAT = {
-    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
-    "ж": "zh", "з": "z", "и": "i", "й": "i", "к": "k", "л": "l", "м": "m",
-    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
-    "ф": "f", "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch",
-    "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "iu", "я": "ia",
-}
 
 
 def text_fingerprint(text: str) -> str:
@@ -68,6 +59,7 @@ def detokenize_bio(tokens: Sequence[str], bio_tags: Sequence[str]) -> tuple[str,
     cur_start: int | None = None
     cur_label: str | None = None
     out_len = 0
+    prev_end = 0
 
     for tok, tag in zip(tokens, bio_tags):
         t = str(tok)
@@ -104,8 +96,8 @@ def detokenize_bio(tokens: Sequence[str], bio_tags: Sequence[str]) -> tuple[str,
     return "".join(parts), spans
 
 
-def is_identifying_pii_per(text: str, start: int, end: int, role_hashes: frozenset[int] = frozenset()) -> bool:
-    """Determine whether a PER span is identifying in mode='pii' (multi-word, initial, slash, KV, or role-preceded)."""
+def is_identifying_pii_per(text: str, start: int, end: int) -> bool:
+    """Determine whether a PER span is identifying in mode='pii' (multi-word, initial, slash, or KV-preceded)."""
     seg = text[start:end]
     if not seg:
         return False
@@ -119,98 +111,30 @@ def is_identifying_pii_per(text: str, start: int, end: int, role_hashes: frozens
         return True
     if '":' in prefix[-12:]:
         return True
-    if role_hashes:
-        toks = scan_tokens(text)
-        for ti, (ts, _, h64, _, oid) in enumerate(toks):
-            if ts == start and ti >= 1 and ((toks[ti - 1][4] & 0x7) != 0) and (toks[ti - 1][2] in role_hashes):
-                return True
     return False
 
 
-def derive_spans_pii(text: str, spans_ner: Sequence[dict[str, Any]], role_hashes: frozenset[int] = frozenset()) -> list[dict[str, Any]]:
+def derive_spans_pii(text: str, spans_ner: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     """Derive mode='pii' targets from mode='ner' spans without external heuristics."""
     return [
         dict(sp)
         for sp in spans_ner
-        if sp.get("label") != "PER" or is_identifying_pii_per(text, int(sp["start"]), int(sp["end"]), role_hashes=role_hashes)
+        if sp.get("label") != "PER" or is_identifying_pii_per(text, int(sp["start"]), int(sp["end"]))
     ]
-
-
-def merge_4state_pii_spans(spans_a: Sequence[dict[str, Any]], spans_b: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Union non-overlapping entity spans keeping priority from spans_a first."""
-    out: list[dict[str, Any]] = []
-    occupied: list[tuple[int, int]] = []
-    for sp in list(spans_a) + list(spans_b):
-        s, e = int(sp["start"]), int(sp["end"])
-        if e <= s or any(max(s, os_) < min(e, oe_) for os_, oe_ in occupied):
-            continue
-        occupied.append((s, e))
-        out.append({"start": s, "end": e, "label": str(sp["label"])})
-    out.sort(key=lambda x: int(x["start"]))
-    return out
-
-
-def mine_role_predecessor_hashes(jsonl_path: Path, max_preds: int = 64) -> frozenset[int]:
-    """Corpus-driven frequency ratio mining of single-token role predecessors before multi-word PER."""
-    if not jsonl_path.exists():
-        return frozenset()
-    tot_c: Counter[int] = Counter()
-    bef_fio: Counter[int] = Counter()
-    tok_len: dict[int, int] = {}
-    with jsonl_path.open("r", encoding="utf-8") as fh:
-        for ln in fh:
-            if not ln.strip():
-                continue
-            r = json.loads(ln)
-            txt = r.get("text", "")
-            if not txt:
-                continue
-            toks = scan_tokens(txt)
-            s_map = {t[0]: i for i, t in enumerate(toks)}
-            for ts, te, h64, _, oid in toks:
-                if (oid & 0x7) != 0 and ((oid >> 3) & 0x7) in (1, 2):
-                    tot_c[h64] += 1
-                    tok_len[h64] = len(lowercase_context_free(txt[ts:te]))
-            for sp in r.get("spans_pii", r.get("spans", ())):
-                if sp.get("label") == "PER":
-                    cs, ce = int(sp["start"]), int(sp["end"])
-                    si = s_map.get(cs)
-                    if si is not None and si >= 1 and len(txt[cs:ce].split()) >= 2:
-                        _, pte, ph64, _, poid = toks[si - 1]
-                        gap = txt[pte:cs]
-                        if (poid & 0x7) != 0 and ((poid >> 3) & 0x7) in (1, 2) and gap.strip() == "" and "\n" not in gap:
-                            bef_fio[ph64] += 1
-
-    ranked = [
-        (cb, cb / max(1, tot_c[h]), h)
-        for h, cb in bef_fio.items()
-        if cb >= 15 and tot_c[h] <= 3200 and tok_len.get(h, 0) >= 3 and (cb / max(1, tot_c[h])) >= 0.30
-    ]
-    ranked.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    return frozenset(h for _, _, h in ranked[:max_preds])
-
-
-def add_single_letter_initials(words: list[str], target_vocab: int) -> list[str]:
-    """Ensure 1-letter Cyrillic and Latin lowercase initials occupy slots inside v_lex."""
-    out = [w for w in words]
-    seen = set(out)
-    initials = [chr(cp) for cp in range(0x0430, 0x0450)] + ["\u0451"] + [chr(cp) for cp in range(ord("a"), ord("z") + 1)]
-    missing = [ch for ch in initials if ch not in seen]
-    if not missing:
-        return out[:target_vocab]
-    if len(out) + len(missing) <= target_vocab:
-        return out + missing
-    return out[: max(0, target_vocab - len(missing))] + missing
 
 
 @dataclass
-class DualCompactChunkDataset:
-    """Compact CSR-packed dual-mode chunk dataset for FlashNER training."""
+class V020CompactChunkDataset:
+    """Compact CSR-packed dual-mode chunk dataset for FlashNER v0.2.0 (`Katana`) training."""
 
     offsets: np.ndarray
     lex_slots: np.ndarray
     in_vocab: np.ndarray
+    is_split: np.ndarray
+    affix_id_0: np.ndarray
+    inner_chain_id: np.ndarray
     ngram_ids: np.ndarray
+    ng_sign12: np.ndarray
     ortho_ids: np.ndarray
     pii_offsets: np.ndarray
     pii_spans: np.ndarray
@@ -230,7 +154,11 @@ class DualCompactChunkDataset:
         return {
             "lex_slots": self.lex_slots[t0:t1],
             "in_vocab": self.in_vocab[t0:t1],
+            "is_split": self.is_split[t0:t1],
+            "affix_id_0": self.affix_id_0[t0:t1],
+            "inner_chain_id": self.inner_chain_id[t0:t1],
             "ngram_ids": self.ngram_ids[t0:t1],
+            "ng_sign12": self.ng_sign12[t0:t1],
             "ortho_ids": self.ortho_ids[t0:t1],
             "pii_spans": [tuple(int(v) for v in row) for row in self.pii_spans[p0:p1]],
             "ner_spans": [tuple(int(v) for v in row) for row in self.ner_spans[n0:n1]],
@@ -246,7 +174,11 @@ class DualCompactChunkDataset:
             offsets=self.offsets,
             lex_slots=self.lex_slots,
             in_vocab=self.in_vocab,
+            is_split=self.is_split,
+            affix_id_0=self.affix_id_0,
+            inner_chain_id=self.inner_chain_id,
             ngram_ids=self.ngram_ids,
+            ng_sign12=self.ng_sign12,
             ortho_ids=self.ortho_ids,
             pii_offsets=self.pii_offsets,
             pii_spans=self.pii_spans,
@@ -258,13 +190,17 @@ class DualCompactChunkDataset:
         )
 
     @classmethod
-    def load_npz(cls, path: Path) -> DualCompactChunkDataset:
+    def load_npz(cls, path: Path) -> V020CompactChunkDataset:
         z = np.load(path)
         return cls(
             offsets=z["offsets"],
             lex_slots=z["lex_slots"],
             in_vocab=z["in_vocab"],
+            is_split=z["is_split"],
+            affix_id_0=z["affix_id_0"],
+            inner_chain_id=z["inner_chain_id"],
             ngram_ids=z["ngram_ids"],
+            ng_sign12=z["ng_sign12"],
             ortho_ids=z["ortho_ids"],
             pii_offsets=z["pii_offsets"],
             pii_spans=z["pii_spans"],
@@ -276,18 +212,146 @@ class DualCompactChunkDataset:
         )
 
 
-def pack_records_to_dataset(
+def build_katana_v020_lexicon(
     records: Sequence[dict[str, Any]],
-    mphf: PtrHashTable,
-    cfg: FlashConfig,
-) -> DualCompactChunkDataset:
-    """Tokenize JSONL records into CSR-packed training chunks aligned to token indices."""
+    aux: KatanaAuxTables,
+    *,
+    num_buckets: int = 32768,
+    num_slots: int = 131072,
+    m61_base: int | None = None,
+) -> tuple[KatanaRootLexicon, dict[str, Any]]:
+    """Discover per-script MDL paradigms, factor stems, and build the v0.2.0 `KatanaRootLexicon`."""
+    script_word_stats: dict[int, dict[str, np.ndarray]] = {sc: {} for sc in INFLECTIONAL_SCRIPTS}
+    script_word_lang: dict[int, dict[str, Counter[str]]] = {sc: defaultdict(Counter) for sc in INFLECTIONAL_SCRIPTS}
+    all_word_freq: Counter[str] = Counter()
+    all_entity_counts: Counter[str] = Counter()
+
+    for rec in records:
+        txt = str(rec.get("text", ""))
+        if not txt:
+            continue
+        lang = str(rec.get("lang", ""))
+        toks = scan_tokens_v020(txt, aux=aux)
+        if not toks:
+            continue
+
+        tok_lbl = [0] * len(toks)
+        for sp in rec.get("spans_ner", rec.get("spans", ())):
+            cid = LABEL_TO_ID.get(str(sp.get("label", "")))
+            if cid is None:
+                continue
+            sp_s, sp_e = int(sp["start"]), int(sp["end"])
+            for ti, (ts, te, _, _, _) in enumerate(toks):
+                if ts >= sp_s and te <= sp_e:
+                    tok_lbl[ti] = cid + 1  # 1=PER, 2=LOC, 3=ORG
+
+        for ti, (ts, te, _, _, oid14) in enumerate(toks):
+            seg = txt[ts:te]
+            low = kv.lowercase_context_free(seg)
+            if not low or len(low) > 48 or has_forbidden_unseen_char(low):
+                continue
+            all_word_freq[low] += 1
+            lbl = tok_lbl[ti]
+            if lbl > 0:
+                all_entity_counts[low] += 1
+
+            sc = pure_morph_script(low)
+            if sc in script_word_stats:
+                st = script_word_stats[sc].get(low)
+                if st is None:
+                    st = np.zeros((10,), dtype=np.float64)
+                    script_word_stats[sc][low] = st
+                cas = oid14 & 0x7
+                is_cap = 1 if cas in (2, 3, 4, 5) else 0
+                st[lbl * 2 + is_cap] += 1.0
+                st[8] += 1.0
+                if is_cap:
+                    st[9] += 1.0
+                if lang:
+                    script_word_lang[sc][low][lang] += 1
+
+    base = sample_random_m61_base() if m61_base is None else int(m61_base)
+    max_stems = int(num_slots * 0.94)
+    affix_entries: list[tuple[int, int, int, int]] = []
+    affix_id_next = 1
+    stem_pmasks: dict[str, int] = {}
+    diagnostics: dict[str, Any] = {}
+
+    for sc in INFLECTIONAL_SCRIPTS:
+        w_stats = script_word_stats[sc]
+        if not w_stats:
+            continue
+        dom_lang = {w: cnt.most_common(1)[0][0] for w, cnt in script_word_lang[sc].items() if cnt}
+        pmodel = discover_script_paradigms_mdl(sc, w_stats, dom_lang)
+        diagnostics[f"script_{sc}"] = pmodel.diagnostics
+
+        for sfx, pmask in sorted(pmodel.affix_pmask.items()):
+            if affix_id_next > kv.SINGLE_AFFIX_CAP:
+                break
+            flags = kv.FLAG_AGGLUT_CHAIN if pmodel.affix_agglut.get(sfx, False) else 0
+            key = kv.affix_key(kv.m61_hash_str(sfx, base), sc, len(sfx))
+            affix_entries.append((key, affix_id_next, flags, pmask))
+            affix_id_next += 1
+
+        sc_words = sorted(w_stats.keys(), key=lambda w: float(w_stats[w][8]), reverse=True)
+        factored = factor_vocabulary_into_stems(sc, pmodel, sc_words, set(w_stats.keys()), dict(all_entity_counts))
+        for st, pm in factored.items():
+            stem_pmasks[st] = stem_pmasks.get(st, 0) | pm
+
+    # Fill remaining capacity with high-frequency non-inflectional tokens and single-letter initials
+    initials = [chr(cp) for cp in range(0x0430, 0x0450)] + ["\u0451"] + [chr(cp) for cp in range(ord("a"), ord("z") + 1)]
+    for ch in initials:
+        stem_pmasks[ch] = stem_pmasks.get(ch, 0) | 0x0001
+    for w, _ in all_word_freq.most_common():
+        if len(stem_pmasks) >= max_stems:
+            break
+        if w not in stem_pmasks:
+            stem_pmasks[w] = 0x0001
+
+    if len(stem_pmasks) > max_stems:
+        ranked_stems = sorted(
+            stem_pmasks.items(),
+            key=lambda kvp: (all_entity_counts.get(kvp[0], 0) * 4 + all_word_freq.get(kvp[0], 0), kvp[1] > 1),
+            reverse=True,
+        )[:max_stems]
+    else:
+        ranked_stems = list(stem_pmasks.items())
+
+    affix_lut = build_cuckoo_affix_lut(affix_entries)
+    inner_keys, inner_map = build_inner_chain_table_u32([])
+    lex = KatanaRootLexicon.build_u8_ptrhash(
+        ranked_stems,
+        m61_base=base,
+        affix_lut=affix_lut,
+        inner_chain_map=inner_map,
+        num_buckets=num_buckets,
+        num_slots=num_slots,
+    )
+    lex.inner_chain_keys = inner_keys
+    diagnostics["total_stems"] = len(ranked_stems)
+    diagnostics["total_affixes"] = len(affix_entries)
+    diagnostics["num_buckets"] = num_buckets
+    diagnostics["num_slots"] = num_slots
+    return lex, diagnostics
+
+
+def pack_records_to_v020_dataset(
+    records: Sequence[dict[str, Any]],
+    lex: KatanaRootLexicon,
+    aux: KatanaAuxTables,
+    cfg: FlashV020Config,
+) -> V020CompactChunkDataset:
+    """Tokenize JSONL records into CSR-packed v0.2.0 training chunks aligned to token boundaries."""
     offs = [0]
     p_offs = [0]
     n_offs = [0]
     lex_all: list[np.ndarray] = []
     inv_all: list[np.ndarray] = []
+    spl_all: list[np.ndarray] = []
+    aff0_all: list[np.ndarray] = []
+    ic_all: list[np.ndarray] = []
     ng_all: list[np.ndarray] = []
+    sgn_all: list[np.ndarray] = []
     or_all: list[np.ndarray] = []
     pii_all: list[np.ndarray] = []
     ner_all: list[np.ndarray] = []
@@ -302,12 +366,12 @@ def pack_records_to_dataset(
         txt = str(rec.get("text", ""))
         if not txt:
             continue
-        toks = scan_tokens(txt)
-        n_tok = len(toks)
+        doc = encode_document_tokens_v020(txt, lex, aux, ngram_modulo=cfg.ngram_vocab_size - 1)
+        n_tok = len(doc["char_starts"])
         if n_tok == 0:
             continue
-        s_map = {t[0]: i for i, t in enumerate(toks)}
-        e_map = {t[1]: i for i, t in enumerate(toks)}
+        s_map = {int(cs): i for i, cs in enumerate(doc["char_starts"].tolist())}
+        e_map = {int(ce): i for i, ce in enumerate(doc["char_ends"].tolist())}
 
         def _align(raw_spans: Sequence[dict[str, Any]]) -> list[tuple[int, int, int]]:
             aligned = []
@@ -324,24 +388,19 @@ def pack_records_to_dataset(
         doc_pii = _align(rec.get("spans_pii", rec.get("spans", ())))
         doc_ner = _align(rec.get("spans_ner", rec.get("spans", ())))
 
-        lx_doc = np.zeros((n_tok,), dtype=np.int32)
-        iv_doc = np.zeros((n_tok,), dtype=np.uint8)
-        ng_doc = np.array([t[3] for t in toks], dtype=np.uint16)
-        or_doc = np.array([t[4] for t in toks], dtype=np.uint16)
-        for i, t in enumerate(toks):
-            sl, hit = mphf.lookup_hash(t[2])
-            lx_doc[i] = sl
-            iv_doc[i] = 1 if hit else 0
-
         pos = 0
         while True:
             end_p = min(n_tok, pos + max_w)
             wlen = end_p - pos
             if wlen > 0:
-                lex_all.append(lx_doc[pos:end_p])
-                inv_all.append(iv_doc[pos:end_p])
-                ng_all.append(ng_doc[pos:end_p])
-                or_all.append(or_doc[pos:end_p])
+                lex_all.append(doc["lex_slots"][pos:end_p])
+                inv_all.append(doc["in_vocab"][pos:end_p])
+                spl_all.append(doc["is_split"][pos:end_p])
+                aff0_all.append(doc["affix_id_0"][pos:end_p])
+                ic_all.append(doc["inner_chain_id"][pos:end_p])
+                ng_all.append(doc["ngram_ids"][pos:end_p])
+                sgn_all.append(doc["ng_sign12"][pos:end_p])
+                or_all.append(doc["ortho_ids"][pos:end_p])
                 cp = np.array([(s - pos, e - pos, c) for s, e, c in doc_pii if pos <= s and e < end_p], dtype=np.int16)
                 cn = np.array([(s - pos, e - pos, c) for s, e, c in doc_ner if pos <= s and e < end_p], dtype=np.int16)
                 if cp.size == 0:
@@ -360,11 +419,15 @@ def pack_records_to_dataset(
                 break
             pos += stride
 
-    return DualCompactChunkDataset(
+    return V020CompactChunkDataset(
         offsets=np.array(offs, dtype=np.int64),
         lex_slots=np.concatenate(lex_all) if lex_all else np.zeros((0,), dtype=np.int32),
         in_vocab=np.concatenate(inv_all) if inv_all else np.zeros((0,), dtype=np.uint8),
+        is_split=np.concatenate(spl_all) if spl_all else np.zeros((0,), dtype=np.uint8),
+        affix_id_0=np.concatenate(aff0_all) if aff0_all else np.zeros((0,), dtype=np.uint16),
+        inner_chain_id=np.concatenate(ic_all) if ic_all else np.zeros((0,), dtype=np.uint8),
         ngram_ids=np.concatenate(ng_all, axis=0) if ng_all else np.zeros((0, NUM_NGRAMS), dtype=np.uint16),
+        ng_sign12=np.concatenate(sgn_all) if sgn_all else np.zeros((0,), dtype=np.uint16),
         ortho_ids=np.concatenate(or_all) if or_all else np.zeros((0,), dtype=np.uint16),
         pii_offsets=np.array(p_offs, dtype=np.int64),
         pii_spans=np.concatenate(pii_all, axis=0) if pii_all else np.zeros((0, 3), dtype=np.int16),
@@ -376,36 +439,20 @@ def pack_records_to_dataset(
     )
 
 
-def build_lexicon_and_mphf(
-    records: Sequence[dict[str, Any]],
-    v_lex: int = 81920,
-    num_buckets: int = 16384,
-    num_slots: int = 82944,
-) -> tuple[list[str], PtrHashTable]:
-    """Build corpus-frequency lexicon with complete single-letter initials and PtrHash MPHF."""
-    freq: Counter[str] = Counter()
-    for r in records:
-        txt = str(r.get("text", ""))
-        if not txt:
-            continue
-        for ts, te, _, _, oid in scan_tokens(txt):
-            if (oid & 0x7) != 0:
-                w = lowercase_context_free(txt[ts:te])
-                if len(w) <= 48:
-                    freq[w] += 1
-    top_words = [w for w, _ in freq.most_common(v_lex)]
-    words = add_single_letter_initials(top_words, v_lex)
-    mphf = PtrHashTable.build(words, num_buckets=num_buckets, num_slots=num_slots)
-    return words, mphf
-
-
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build FlashNER lexicon, MPHF, and packed chunk datasets.")
-    parser.add_argument("--train-jsonl", type=Path, default=REPO_ROOT / "data" / "train_core.jsonl")
-    parser.add_argument("--val-jsonl", type=Path, default=REPO_ROOT / "data" / "val.jsonl")
-    parser.add_argument("--out-dir", type=Path, default=REPO_ROOT / "build" / "cache")
-    parser.add_argument("--v-lex", type=int, default=81920)
-    parser.add_argument("--limit", type=int, default=None)
+    parser = argparse.ArgumentParser(
+        description="Build FlashNER v0.2.0 (Katana) MDL root-affix lexicon, PtrHash tables, and packed chunk datasets."
+    )
+    parser.add_argument("--train-jsonl", type=Path, default=REPO_ROOT / "data" / "train.jsonl", help="Training JSONL corpus.")
+    parser.add_argument("--val-jsonl", type=Path, default=REPO_ROOT / "data" / "val.jsonl", help="Optional validation JSONL.")
+    parser.add_argument("--tables-dir", type=Path, default=default_katana_tables_dir(), help="Katana Unicode tables directory.")
+    parser.add_argument("--out-dir", type=Path, default=REPO_ROOT / "build" / "cache_v020", help="Output cache directory.")
+    parser.add_argument("--num-buckets", type=int, default=32768, help="Power-of-two PtrHash bucket count.")
+    parser.add_argument("--num-slots", type=int, default=131072, help="PtrHash lexical slot capacity.")
+    parser.add_argument("--max-chunk-tokens", type=int, default=192, help="Maximum tokens per strided chunk.")
+    parser.add_argument("--stride-tokens", type=int, default=160, help="Stride between overlapping chunks.")
+    parser.add_argument("--max-span", type=int, default=28, help="Maximum Semi-CRF entity span width.")
+    parser.add_argument("--limit", type=int, default=None, help="Optional cap on training records for quick tests.")
     args = parser.parse_args()
 
     t0 = time.perf_counter()
@@ -417,25 +464,28 @@ def main() -> int:
     if args.limit is not None:
         records = records[: args.limit]
 
-    cfg = FlashConfig(v_lex=args.v_lex, mphf_buckets=16384, mphf_slots=82944)
-    words, mphf = build_lexicon_and_mphf(records, v_lex=cfg.v_lex, num_buckets=cfg.mphf_buckets, num_slots=cfg.mphf_slots)
-    ds = pack_records_to_dataset(records, mphf, cfg)
+    aux = KatanaAuxTables.from_tables_dir(args.tables_dir)
+    cfg = FlashV020Config(
+        mphf_buckets=args.num_buckets,
+        mphf_slots=args.num_slots,
+        max_chunk_tokens=args.max_chunk_tokens,
+        stride_tokens=args.stride_tokens,
+        max_span=args.max_span,
+    )
+    lex, diag = build_katana_v020_lexicon(records, aux, num_buckets=args.num_buckets, num_slots=args.num_slots)
+    ds = pack_records_to_v020_dataset(records, lex, aux, cfg)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     ds.save_npz(args.out_dir / "train_chunks.npz")
-    (args.out_dir / "lexicon.json").write_text(
-        json.dumps({"tokens": words, "v_lex": len(words)}, ensure_ascii=False),
+    lex.save_npz(args.out_dir / "katana_lexicon.npz")
+    (args.out_dir / "lexicon_stats.json").write_text(
+        json.dumps(diag, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    np.savez(
-        args.out_dir / "mphf.npz",
-        num_buckets=np.array([mphf.num_buckets], dtype=np.int64),
-        num_slots=np.array([mphf.num_slots], dtype=np.int64),
-        pilots=mphf.pilots,
-        slot_fps=mphf.slot_fps,
-        slot_vocab_idx=mphf.slot_vocab_idx,
+    print(
+        f"[prepare_data] Built {len(ds):,} v0.2.0 chunks, {diag['total_stems']:,} stems, "
+        f"{diag['total_affixes']} affixes in {time.perf_counter() - t0:.2f}s -> {args.out_dir}"
     )
-    print(f"[prepare_data] Built {len(ds):,} chunks and {len(words):,}-word MPHF in {time.perf_counter() - t0:.2f}s")
     return 0
 
 

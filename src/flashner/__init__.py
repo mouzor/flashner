@@ -1,16 +1,46 @@
-"""FlashNER: Zero-dependency Rust + SIMD NER and PII redaction runtime."""
+"""FlashNER: Zero-dependency Rust + SIMD 24-language NER and PII redaction runtime."""
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 import threading
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, IO, Mapping, Sequence
 
-from flashner._flash_engine import NativeFlashEngine, verify_kernels
+try:
+    from flashner._flash_engine import NativeFlashEngine, verify_kernels
+except ModuleNotFoundError:
+    # Support running from a source checkout (with `src/` on sys.path) alongside an
+    # installed wheel whose compiled `_flash_engine` extension lives in site-packages.
+    import importlib.machinery as _machinery
+    import importlib.util as _util
+    import sys as _sys
+
+    _ext_mod = None
+    _this_pkg_dir = Path(__file__).resolve().parent
+    for _entry in _sys.path:
+        _cand_dir = Path(_entry).resolve() / "flashner"
+        if _cand_dir == _this_pkg_dir or not _cand_dir.is_dir():
+            continue
+        for _sfx in _machinery.EXTENSION_SUFFIXES:
+            _cand = _cand_dir / f"_flash_engine{_sfx}"
+            if _cand.is_file():
+                _spec = _util.spec_from_file_location("flashner._flash_engine", _cand)
+                if _spec is not None and _spec.loader is not None:
+                    _ext_mod = _util.module_from_spec(_spec)
+                    _sys.modules["flashner._flash_engine"] = _ext_mod
+                    _spec.loader.exec_module(_ext_mod)
+                    break
+        if _ext_mod is not None:
+            break
+    if _ext_mod is None:
+        raise
+    NativeFlashEngine = _ext_mod.NativeFlashEngine
+    verify_kernels = _ext_mod.verify_kernels
 from flashner._hub import MODEL_SPECS, default_cache_dir, resolve_model_path
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 _DEFAULT_LOCK = threading.Lock()
 _DEFAULT_ENGINE: FlashNER | None = None
@@ -40,9 +70,16 @@ class Entity:
 def _spans_to_entities(
     text: str,
     spans: Sequence[tuple[int, int, str, float]],
+    char_offset: int = 0,
 ) -> list[Entity]:
     return [
-        Entity(start=s, end=e, label=lbl, score=float(sc), text=text[s:e])
+        Entity(
+            start=char_offset + s,
+            end=char_offset + e,
+            label=lbl,
+            score=float(sc),
+            text=text[s:e],
+        )
         for s, e, lbl, sc in spans
     ]
 
@@ -78,6 +115,66 @@ def _apply_redaction(
         cursor = ent.end
     parts.append(text[cursor:])
     return "".join(parts)
+
+
+def _iter_text_pieces(
+    source: str | Path | IO[str] | IO[bytes] | Iterable[str | bytes],
+    read_size: int,
+) -> Iterator[str]:
+    if isinstance(source, Path):
+        with source.open("r", encoding="utf-8") as fh:
+            while True:
+                chunk = fh.read(read_size)
+                if not chunk:
+                    break
+                yield chunk
+        return
+
+    if isinstance(source, str):
+        p = Path(source)
+        if "\n" not in source and len(source) <= 1024 and p.is_file():
+            with p.open("r", encoding="utf-8") as fh:
+                while True:
+                    chunk = fh.read(read_size)
+                    if not chunk:
+                        break
+                    yield chunk
+            return
+        yield source
+        return
+
+    read_fn = getattr(source, "read", None)
+    if callable(read_fn):
+        pending_bytes = b""
+        while True:
+            raw = read_fn(read_size)
+            if not raw:
+                if pending_bytes:
+                    yield pending_bytes.decode("utf-8")
+                break
+            if isinstance(raw, bytes):
+                buf = pending_bytes + raw
+                # Keep incomplete trailing UTF-8 multibyte sequence for next read
+                cut = len(buf)
+                while cut > 0 and (buf[cut - 1] & 0xC0) == 0x80 and (len(buf) - cut) < 4:
+                    cut -= 1
+                if cut > 0 and buf[cut - 1] >= 0xC0:
+                    lead = buf[cut - 1]
+                    need = 4 if lead >= 0xF0 else (3 if lead >= 0xE0 else 2)
+                    if len(buf) - (cut - 1) < need:
+                        cut -= 1
+                pending_bytes = buf[cut:]
+                if cut > 0:
+                    yield buf[:cut].decode("utf-8")
+            else:
+                yield str(raw)
+        return
+
+    for item in source:
+        if isinstance(item, bytes):
+            yield item.decode("utf-8")
+        else:
+            yield str(item)
 
 
 class FlashNER:
@@ -150,6 +247,47 @@ class FlashNER:
         mode: str = "pii",
     ) -> list[tuple[int, int, str, float]]:
         return self._native.predict_long_text(text, labels=labels, mode=mode)
+
+    def predict_stream(
+        self,
+        stream: str | Path | IO[str] | IO[bytes] | Iterable[str | bytes],
+        labels: Sequence[str] | None = None,
+        mode: str = "pii",
+        *,
+        chunk_chars: int = 1_048_576,
+    ) -> Iterator[Entity]:
+        """Stream-extract entities from a file path, IO stream, or iterable of text chunks.
+
+        Splits blocks cleanly on newline/whitespace boundaries in bounded memory and yields
+        `Entity` objects with global document character offsets (`start`, `end`).
+        """
+        step = max(4096, int(chunk_chars))
+        buf = ""
+        global_char_offset = 0
+
+        for piece in _iter_text_pieces(stream, step):
+            if not piece:
+                continue
+            buf += piece
+            while len(buf) >= step:
+                cut = buf.rfind("\n", max(0, step - 65_536), step)
+                if cut < 0:
+                    cut = buf.rfind(" ", max(0, step - 65_536), step)
+                if cut < 0:
+                    cut = step
+                else:
+                    cut += 1
+                block = buf[:cut]
+                buf = buf[cut:]
+                spans = self.predict_long_text(block, labels=labels, mode=mode)
+                for ent in _spans_to_entities(block, spans, char_offset=global_char_offset):
+                    yield ent
+                global_char_offset += len(block)
+
+        if buf:
+            spans = self.predict_long_text(buf, labels=labels, mode=mode)
+            for ent in _spans_to_entities(buf, spans, char_offset=global_char_offset):
+                yield ent
 
     def debug_potentials(
         self,
@@ -313,6 +451,19 @@ def extract(
     return get_default_engine().extract(text, labels=labels, mode=mode, long_text=long_text)
 
 
+def predict_stream(
+    stream: str | Path | IO[str] | IO[bytes] | Iterable[str | bytes],
+    labels: Sequence[str] | None = None,
+    mode: str = "pii",
+    *,
+    chunk_chars: int = 1_048_576,
+) -> Iterator[Entity]:
+    """Stream-extract entities using the default cached engine."""
+    return get_default_engine().predict_stream(
+        stream, labels=labels, mode=mode, chunk_chars=chunk_chars
+    )
+
+
 def redact(
     text: str,
     labels: Sequence[str] | None = None,
@@ -344,16 +495,12 @@ __all__ = [
     "Entity",
     "FlashEngine",
     "FlashNER",
-    "MODEL_SPECS",
-    "NativeFlashEngine",
     "__version__",
     "anonymize",
     "deanonymize",
-    "default_cache_dir",
     "extract",
-    "get_default_engine",
     "load",
+    "predict_stream",
     "redact",
-    "resolve_model_path",
     "verify_kernels",
 ]
